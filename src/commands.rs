@@ -1103,7 +1103,9 @@ pub fn run_command(cmd: Command) -> Result<i32> {
             trace!("Command::Compile {{ {:?}, {:?}, {:?} }}", exe, cmdline, cwd);
 
             let jobserver = Client::from_env_fifo().unwrap_or_else(Client::new);
+            let rust_incremental = config.rust_incremental.for_compile(&env_vars);
             if config.rust_incremental.mode == RustIncremental::Cache
+                && rust_incremental.mode == RustIncremental::Cache
                 && compiler::is_rustc_like(&exe)
                 && let Some(local) = compiler::local_incremental_command(
                     Path::new(&exe),
@@ -1131,7 +1133,6 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 local.session.prune(config.incremental_prune_days());
                 return result.context("failed to execute incremental compile");
             }
-            let rust_incremental = config.rust_incremental.for_compile(&env_vars);
             let addr = get_addr();
             let conn = if config.server.autostart {
                 connect_or_start_server(&addr, config)?

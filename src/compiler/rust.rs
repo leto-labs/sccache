@@ -3004,6 +3004,9 @@ where
                 manifest.add("incremental", miss_explain::digest("-C incremental"));
             }
         }
+        let incremental = (self.incremental_settings.mode != RustIncremental::CachePlain)
+            .then_some(incremental)
+            .flatten();
         if let Some(manifest) = &mut manifest {
             record_rust_files(
                 manifest,
@@ -3293,8 +3296,9 @@ where
         env_vars: &[(OsString, OsString)],
         basedirs: &[Vec<u8>],
     ) -> Result<Option<(&'static str, Box<dyn CompileCommand<T>>)>> {
-        if self.incremental_settings.mode != RustIncremental::Cache
-            && self.parsed_args.linked.is_none()
+        if self.incremental_settings.mode == RustIncremental::CachePlain
+            || (self.incremental_settings.mode != RustIncremental::Cache
+                && self.parsed_args.linked.is_none())
         {
             return Ok(None);
         }
@@ -3409,7 +3413,11 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             }
 
             // The mappings name local paths, which the build server does not have.
-            if self.remaps_basedirs || self.incremental.is_some() || self.linked.is_some() {
+            if self.remaps_basedirs
+                || self.incremental.is_some()
+                || self.linked.is_some()
+                || self.arguments.iter().any(is_incremental_argument)
+            {
                 return None;
             }
 
@@ -4923,6 +4931,31 @@ LLVM version: 15.0.2
             warm.cache_store_veto(),
             Some(CacheStoreVeto::RustIncrementalSession)
         );
+
+        fixture.touch(first_build_output).unwrap();
+        let mut cache_plain = new_hasher(emit, RustIncremental::CachePlain, Incremental);
+        assert!(
+            cache_plain
+                .cache_bypass_command(cwd, &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        let plain_warm = hash(&mut *cache_plain);
+        assert_eq!(first_build.key, plain_warm.key);
+        let plain_cmd = compile(&plain_warm);
+        let plain_warm_args = plain_cmd.get_arguments();
+        assert!(
+            plain_warm_args
+                .iter()
+                .all(|arg| arg != "--codegen" && !arg.starts_with("incremental="))
+        );
+        assert!(
+            plain_warm_args
+                .windows(2)
+                .any(|pair| pair[0] == "-C" && pair[1] == "lto=off")
+        );
+        assert!(plain_cmd.cache_store_veto().is_none());
+        fs::remove_file(cwd.join(first_build_output)).unwrap();
         fs::remove_dir_all(session.path()).unwrap();
 
         let mut link_only = new_hasher("--emit=link", RustIncremental::Cache, Plain);
@@ -4944,7 +4977,11 @@ LLVM version: 15.0.2
             parse_rust_lib(extra, cwd, RustIncremental::Off),
             CompilerArguments::CannotCache("incremental", None)
         );
-        for mode in [RustIncremental::Cache, RustIncremental::CacheNoBypass] {
+        for mode in [
+            RustIncremental::Cache,
+            RustIncremental::CacheNoBypass,
+            RustIncremental::CachePlain,
+        ] {
             let CompilerArguments::Ok(args) = parse_rust_lib(extra, cwd, mode) else {
                 panic!("expected incremental arguments to parse in {mode:?}");
             };

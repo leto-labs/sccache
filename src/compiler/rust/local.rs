@@ -15,8 +15,9 @@ pub(crate) fn plain_first_build_arguments(
     cwd: &Path,
     settings: RustIncrementalSettings,
 ) -> Option<(Vec<OsString>, Option<tempfile::NamedTempFile>)> {
+    let always_plain = settings.mode == RustIncremental::CachePlain;
     if settings.mode == RustIncremental::Off
-        || settings.first_build != RustIncrementalFirstBuild::Plain
+        || (!always_plain && settings.first_build != RustIncrementalFirstBuild::Plain)
         || !is_rustc_like(executable)
         || !arguments.iter().any(|arg| {
             arg.as_encoded_bytes()
@@ -82,9 +83,20 @@ pub(crate) fn plain_first_build_arguments(
     if incremental.is_empty() {
         return None;
     }
-    let output = cwd.join(primary_output(&parsed)?);
-    if output.try_exists().ok()? {
-        return None;
+    if always_plain {
+        if parsed.iter().any(|arg| {
+            matches!(
+                arg.get_data(),
+                Some(ArgData::NotCompilationFlag | ArgData::NotCompilation(_))
+            )
+        }) {
+            return None;
+        }
+    } else {
+        let output = cwd.join(primary_output(&parsed)?);
+        if output.try_exists().ok()? {
+            return None;
+        }
     }
 
     if !explicit_lto {
@@ -288,6 +300,12 @@ mod test {
     #[test_case(RustIncremental::Cache, RustIncrementalFirstBuild::Plain, false, &["--codegen=lto=thin"], Some(&["--codegen=lto=thin"]); "explicit lto")]
     #[test_case(RustIncremental::Cache, RustIncrementalFirstBuild::Plain, false, &["-gClto"], Some(&["-gClto"]); "grouped explicit lto")]
     #[test_case(RustIncremental::Cache, RustIncrementalFirstBuild::Plain, false, &["--emit=dep-info"], None; "unknown primary output")]
+    #[test_case(RustIncremental::CachePlain, RustIncrementalFirstBuild::Plain, false, &[], Some(&["-C", "lto=off"]); "cache plain missing output")]
+    #[test_case(RustIncremental::CachePlain, RustIncrementalFirstBuild::Plain, true, &[], Some(&["-C", "lto=off"]); "cache plain existing output")]
+    #[test_case(RustIncremental::CachePlain, RustIncrementalFirstBuild::Incremental, true, &[], Some(&["-C", "lto=off"]); "cache plain overrides incremental first build")]
+    #[test_case(RustIncremental::CachePlain, RustIncrementalFirstBuild::Plain, true, &["--codegen=lto=thin"], Some(&["--codegen=lto=thin"]); "cache plain explicit lto")]
+    #[test_case(RustIncremental::CachePlain, RustIncrementalFirstBuild::Plain, true, &["--emit=dep-info"], Some(&["--emit=dep-info", "-C", "lto=off"]); "cache plain unknown primary output")]
+    #[test_case(RustIncremental::CachePlain, RustIncrementalFirstBuild::Plain, false, &["--print=cfg"], None; "cache plain skips non compilation")]
     fn test_plain_first_build_decision(
         mode: RustIncremental,
         first_build: RustIncrementalFirstBuild,

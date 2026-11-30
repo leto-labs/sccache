@@ -9,7 +9,7 @@ server_startup_timeout_ms = 10000
 # Optional server-side JSON Lines log for Rust cache misses. Use an absolute path.
 miss_explain = "/home/leovigna/.cache/sccache/explain/misses.jsonl"
 
-# Cache incremental Rust compiles: "off", "cache", or "cache-no-bypass".
+# Cache incremental Rust compiles: "off", "cache", "cache-no-bypass", or "cache-plain".
 rust_incremental = "off"
 
 # Codegen on first-build misses in either incremental cache mode.
@@ -239,7 +239,7 @@ Note that some env variables may need sccache server restart to take effect.
 
 * `SCCACHE_ALLOW_CORE_DUMPS` to enable core dumps by the server
 * `SCCACHE_ALLOW_INCREMENTAL=cache` in a compile's environment enables incremental caching when the server mode is `off`.
-* `SCCACHE_RUST_INCREMENTAL` overrides the server's `rust_incremental` setting. Values are `off` (default), `cache`, and `cache-no-bypass`. Restart the server to change modes. See [incremental compilation](Rust.md#incremental-compilation).
+* `SCCACHE_RUST_INCREMENTAL` overrides the server's `rust_incremental` setting. Values are `off` (default), `cache`, `cache-no-bypass`, and `cache-plain`. Restart the server to change modes; setting `SCCACHE_RUST_INCREMENTAL=cache-plain` in a compile's environment also selects `cache-plain` per compile whenever incremental caching is active on the server. See [incremental compilation](Rust.md#incremental-compilation).
 * `SCCACHE_RUST_INCREMENTAL_FIRST_BUILD` overrides the server's `rust_incremental_first_build` setting. Values are `plain` (default) and `incremental`. Restart the server to change the setting. See [incremental compilation](Rust.md#incremental-compilation).
 * `SCCACHE_RUST_HASH_CARGO_ENV` overrides the server's `rust_hash_cargo_env` setting. Values are `semantic` (default) and `all`. Restart the server to change the setting. See [Cargo environment variables](Rust.md#cargo-environment-variables).
 * `SCCACHE_RUST_CACHE_LINKED` overrides the server's `rust_cache_linked` setting. Values are `off` (default), `check`, `proc-macro`, `tests`, and `all`. Restart the server to change the setting. See [Rust caching](Rust.md#caching-test-binary-and-proc-macro-targets).

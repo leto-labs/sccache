@@ -209,6 +209,14 @@ environment selects `cache` when the configured mode is `off`.
   session, later invocations skip the cache and use that session directly.
 - `cache-no-bypass` always looks up eligible invocations and applies the same
   cold-session rule to writes.
+- `cache-plain` always looks up eligible invocations using the same incremental
+  cache key as `cache`, never bypasses to a local session, strips
+  `-C incremental` (adding `-C lto=off` unless `-C lto` is already set) on
+  every local compile including rebuilds and uncached fallbacks, and stores
+  every cacheable compile. Setting `SCCACHE_RUST_INCREMENTAL=cache-plain` in a
+  compile's environment enables it per compile whenever incremental caching is
+  active on the server (useful for shared cache pre-warmers that reuse one
+  target directory).
 
 Set `SCCACHE_RUST_INCREMENTAL=cache` in the build environment as well as on
 the server to bypass cache traffic before connecting. For targets enabled by

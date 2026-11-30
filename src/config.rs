@@ -803,6 +803,7 @@ pub enum RustIncremental {
     Off,
     Cache,
     CacheNoBypass,
+    CachePlain,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -850,44 +851,84 @@ pub struct RustIncrementalSettings {
 
 impl RustIncrementalSettings {
     pub(crate) fn for_compile(self, env_vars: &[(OsString, OsString)]) -> Self {
-        if self.mode == RustIncremental::Off
+        let mut settings = self;
+        if settings.mode == RustIncremental::Off
             && env_vars.iter().any(|(key, value)| {
                 env_var_name_matches(key, "SCCACHE_ALLOW_INCREMENTAL") && value == "cache"
             })
         {
-            Self {
-                mode: RustIncremental::Cache,
-                ..self
-            }
-        } else {
-            self
+            settings.mode = RustIncremental::Cache;
         }
+        if settings.mode != RustIncremental::Off
+            && env_vars.iter().any(|(key, value)| {
+                env_var_name_matches(key, "SCCACHE_RUST_INCREMENTAL") && value == "cache-plain"
+            })
+        {
+            settings.mode = RustIncremental::CachePlain;
+        }
+        settings
     }
 }
 
 #[test]
 fn test_rust_incremental_compile_alias() {
-    use RustIncremental::{Cache, CacheNoBypass, Off};
+    use RustIncremental::{Cache, CacheNoBypass, CachePlain, Off};
 
-    let mode = |configured, key: &str, value: &str| {
+    let mode = |configured, vars: &[(&str, &str)]| {
+        let env: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect();
         let settings = RustIncrementalSettings {
             mode: configured,
             first_build: RustIncrementalFirstBuild::Incremental,
         }
-        .for_compile(&[(key.into(), value.into())]);
+        .for_compile(&env);
         assert_eq!(settings.first_build, RustIncrementalFirstBuild::Incremental);
         settings.mode
     };
     for value in ["", "0", "1", "true", "Cache"] {
-        assert_eq!(mode(Off, "SCCACHE_ALLOW_INCREMENTAL", value), Off);
+        assert_eq!(mode(Off, &[("SCCACHE_ALLOW_INCREMENTAL", value)]), Off);
     }
-    assert_eq!(mode(Off, "SCCACHE_ALLOW_INCREMENTAL", "cache"), Cache);
+    assert_eq!(mode(Off, &[("SCCACHE_ALLOW_INCREMENTAL", "cache")]), Cache);
     assert_eq!(
-        mode(CacheNoBypass, "SCCACHE_ALLOW_INCREMENTAL", "cache"),
+        mode(CacheNoBypass, &[("SCCACHE_ALLOW_INCREMENTAL", "cache")]),
         CacheNoBypass
     );
     assert_eq!(
-        mode(Off, "sccache_allow_incremental", "cache") == Cache,
+        mode(Off, &[("sccache_allow_incremental", "cache")]) == Cache,
+        cfg!(windows)
+    );
+    assert_eq!(
+        mode(Cache, &[("SCCACHE_RUST_INCREMENTAL", "cache-plain")]),
+        CachePlain
+    );
+    assert_eq!(
+        mode(
+            CacheNoBypass,
+            &[("SCCACHE_RUST_INCREMENTAL", "cache-plain")]
+        ),
+        CachePlain
+    );
+    assert_eq!(
+        mode(Off, &[("SCCACHE_RUST_INCREMENTAL", "cache-plain")]),
+        Off
+    );
+    assert_eq!(
+        mode(
+            Off,
+            &[
+                ("SCCACHE_ALLOW_INCREMENTAL", "cache"),
+                ("SCCACHE_RUST_INCREMENTAL", "cache-plain"),
+            ]
+        ),
+        CachePlain
+    );
+    for value in ["", "off", "cache", "cache-no-bypass"] {
+        assert_eq!(mode(Cache, &[("SCCACHE_RUST_INCREMENTAL", value)]), Cache);
+    }
+    assert_eq!(
+        mode(Cache, &[("sccache_rust_incremental", "cache-plain")]) == CachePlain,
         cfg!(windows)
     );
 }
@@ -1498,7 +1539,12 @@ fn config_from_env() -> Result<EnvConfig> {
             "off" => RustIncremental::Off,
             "cache" => RustIncremental::Cache,
             "cache-no-bypass" => RustIncremental::CacheNoBypass,
-            _ => bail!("SCCACHE_RUST_INCREMENTAL must be off, cache, or cache-no-bypass"),
+            "cache-plain" => RustIncremental::CachePlain,
+            _ => {
+                bail!(
+                    "SCCACHE_RUST_INCREMENTAL must be off, cache, cache-no-bypass, or cache-plain"
+                )
+            }
         }),
         Err(env::VarError::NotPresent) => None,
         Err(err) => return Err(err).context("Invalid SCCACHE_RUST_INCREMENTAL"),
@@ -2944,6 +2990,7 @@ fn test_rust_incremental_config() {
         ("off", RustIncremental::Off),
         ("cache", RustIncremental::Cache),
         ("cache-no-bypass", RustIncremental::CacheNoBypass),
+        ("cache-plain", RustIncremental::CachePlain),
     ] {
         assert_eq!(
             Config::from_env_and_file_configs(mode(Some(value)), file())

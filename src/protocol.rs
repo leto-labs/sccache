@@ -921,6 +921,20 @@ mod tests {
             assert_eq!(info.incremental_prune_days, prune_days);
             assert_eq!(info.cache_mode, CacheMode::ReadOnly);
         }
+        let mut cache_plain = info;
+        cache_plain.rust_incremental = RustIncrementalSettings {
+            mode: crate::config::RustIncremental::CachePlain,
+            first_build: Plain,
+        };
+        let cache_plain_frame = encode_response(&Response::StorageHandshake(cache_plain)).unwrap();
+        let Response::StorageHandshake(decoded) = decode_response(&cache_plain_frame).unwrap()
+        else {
+            panic!("expected storage handshake");
+        };
+        assert_eq!(
+            decoded.rust_incremental.mode,
+            crate::config::RustIncremental::CachePlain
+        );
     }
 
     #[test]

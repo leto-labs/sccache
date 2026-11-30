@@ -1748,6 +1748,89 @@ fn test_rust_cargo_incremental_plain_first_build_then_rebuild_and_bypass() -> Re
     run_incremental_bin(&a, 130)
 }
 
+#[test_case(false ; "daemon")]
+#[test_case(true ; "client side")]
+#[serial]
+fn test_rust_cargo_incremental_cache_plain_keeps_keys_and_skips_sessions(
+    client_side: bool,
+) -> Result<()> {
+    let (test, [a, b, ..]) = incremental_chain_checkouts(client_side)?;
+    let crates = &["la", "lb", "mylib"];
+    let prewarm = |checkout: &Path| {
+        let mut cargo = incremental_cargo(&test, checkout, "build");
+        cargo
+            .arg("--workspace")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("SCCACHE_RUST_INCREMENTAL", "cache-plain")
+            .env("SCCACHE_BASEDIRS", checkout);
+        if client_side {
+            cargo.env("SCCACHE_CLIENT_SIDE", "required");
+        }
+        cargo
+    };
+    let worktree = |checkout: &Path| {
+        let mut cargo = incremental_cargo(&test, checkout, "build");
+        cargo
+            .arg("--workspace")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("SCCACHE_RUST_INCREMENTAL", "cache")
+            .env("SCCACHE_BASEDIRS", checkout);
+        cargo
+    };
+
+    // First build and repeated rebuilds in the same checkout all stay plain,
+    // create no incremental sessions, and keep writing to the shared cache.
+    prewarm(&a).assert().try_success()?;
+    assert_eq!(incremental_stats(&test, 0, 3)?["cache_writes"], 3);
+    assert_cache_only_sessions(&a, crates)?;
+    assert!(incremental_crate_dirs(&a, "mybin")?.is_empty());
+    run_incremental_bin(&a, 110)?;
+
+    zero_incremental_stats()?;
+    edit_la(&a, 20)?;
+    prewarm(&a).assert().try_success()?;
+    assert_eq!(incremental_stats(&test, 0, 3)?["cache_writes"], 3);
+    assert_cache_only_sessions(&a, crates)?;
+    assert!(incremental_crate_dirs(&a, "mybin")?.is_empty());
+    run_incremental_bin(&a, 120)?;
+
+    zero_incremental_stats()?;
+    edit_la(&a, 30)?;
+    prewarm(&a).assert().try_success()?;
+    assert_eq!(incremental_stats(&test, 0, 3)?["cache_writes"], 3);
+    assert_cache_only_sessions(&a, crates)?;
+    assert!(incremental_crate_dirs(&a, "mybin")?.is_empty());
+    run_incremental_bin(&a, 130)?;
+
+    // A normal worktree with rust_incremental = "cache" hits every crate
+    // populated by cache-plain.
+    zero_incremental_stats()?;
+    edit_la(&b, 30)?;
+    worktree(&b).assert().try_success()?;
+    assert_eq!(incremental_stats(&test, 3, 0)?["cache_writes"], 0);
+    run_incremental_bin(&b, 130)?;
+
+    // Even if a checkout already has a finalized private incremental session,
+    // cache-plain does not bypass to it and still writes to the shared cache.
+    zero_incremental_stats()?;
+    edit_la(&b, 40)?;
+    worktree(&b).assert().try_success()?;
+    assert_eq!(incremental_stats(&test, 0, 3)?["cache_writes"], 3);
+    let existing = crates
+        .iter()
+        .map(|name| incremental_sessions(&b, name))
+        .collect::<Result<Vec<_>>>()?;
+
+    zero_incremental_stats()?;
+    edit_la(&b, 50)?;
+    prewarm(&b).assert().try_success()?;
+    assert_eq!(incremental_stats(&test, 0, 3)?["cache_writes"], 3);
+    for (name, old) in crates.iter().zip(existing) {
+        assert_eq!(incremental_sessions(&b, name)?, old);
+    }
+    run_incremental_bin(&b, 150)
+}
+
 #[test_case(false ; "legacy cache")]
 #[test_case(true ; "partially mixed cache")]
 #[serial]
