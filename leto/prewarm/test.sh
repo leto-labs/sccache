@@ -100,7 +100,7 @@ cat >"$tmp/bin/sccache" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$SCCACHE_SERVER_PORT" == 4250 ]]
-[[ "$SCCACHE_CLIENT_SIDE" == required && "$SCCACHE_SERVER_AUTOSTART" == false ]]
+[[ "$SCCACHE_CLIENT_SIDE" == required && "$SCCACHE_SERVER_AUTOSTART" == false && "$SCCACHE_RUST_INCREMENTAL" == cache-plain ]]
 if [[ "$*" == '--show-stats --stats-format=json' ]]; then
   count=$(wc -l <"$FIXTURE_CONTROL/sccache.log")
   printf '{"effective_cache_mode":"ReadWrite","stats":{"compile_requests":%s,"cache_hits":{"counts":{}},"cache_misses":{"counts":{"Rust":%s}},"cache_writes":%s}}\n' \

@@ -690,7 +690,11 @@ def prewarm(checkout, marker, settings, cap_bytes, status, log, interrupted):
             return result
 
     env = cargo_env(checkout, settings)
-    env.update(SCCACHE_CLIENT_SIDE="required", SCCACHE_SERVER_AUTOSTART="false")
+    env.update(
+        SCCACHE_CLIENT_SIDE="required",
+        SCCACHE_SERVER_AUTOSTART="false",
+        SCCACHE_RUST_INCREMENTAL="cache-plain",
+    )
     before = stats_snapshot(checkout, env, settings)
     log_event(log, f"warming {tip} with {jobs} private Cargo jobs")
     try:

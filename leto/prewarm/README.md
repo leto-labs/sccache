@@ -14,7 +14,8 @@ and their sizing estimates.
 
 Use Linux with cgroup v2 and systemd 253 or newer, Git, GNU coreutils, util-linux,
 Python 3.11 or newer, a Leto sccache client that supports
-`SCCACHE_CLIENT_SIDE=required`, and the project's usual Rust toolchain. Use a
+`SCCACHE_CLIENT_SIDE=required` and `SCCACHE_RUST_INCREMENTAL=cache-plain`
+(`leto-0.20.0-16` or newer), and the project's usual Rust toolchain. Use a
 running shared sccache server. The stats client must connect to that server
 and report `effective_cache_mode` in JSON. The default client port is 4226.
 
@@ -64,9 +65,11 @@ The config uses one `NAME=value` per line. Quote values containing spaces or
 Values are literal after shell-style quote removal. `PREWARM_REPO` supports
 `~` expansion. Other settings can use absolute paths. Project settings override
 the inherited environment. Keys without the `PREWARM_` prefix go to the Cargo
-wrapper and the stats client. The runner sets `SCCACHE_CLIENT_SIDE=required`
-and `SCCACHE_SERVER_AUTOSTART=false` for warming. The config and cache roots honor
-`XDG_CONFIG_HOME` and `XDG_CACHE_HOME`.
+wrapper and the stats client. The runner sets `SCCACHE_CLIENT_SIDE=required`,
+`SCCACHE_SERVER_AUTOSTART=false`, and `SCCACHE_RUST_INCREMENTAL=cache-plain`
+for warming so repeated rebuilds in the shared checkout keep the incremental
+cache keys without bypassing or creating incremental sessions. The config and
+cache roots honor `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`.
 
 | Setting | Default and purpose |
 | --- | --- |
