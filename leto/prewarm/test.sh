@@ -679,3 +679,68 @@ else:
 PY
 rm -rf -- "$probe"
 printf 'ok - pre-warm folder gets a btrfs compression property, inherited by new outputs\n'
+
+# Submodule sync: top-level only (non-recursive), --reference from canonical
+# repo when available, forced update on commit bumps/dirty state, URL sync,
+# and clean fallback when the canonical repo has no local module gitdir.
+export GIT_CONFIG_GLOBAL="$tmp/gitconfig"
+git config --global protocol.file.allow always
+sub_nested=$tmp/sub-nested
+sub_origin=$tmp/sub-origin
+sub_mirror=$tmp/sub-mirror
+git init -q -b main "$sub_nested"
+git -C "$sub_nested" config user.name Test
+git -C "$sub_nested" config user.email test@example.com
+printf 'nested\n' >"$sub_nested/deep.txt"
+git -C "$sub_nested" add deep.txt
+git -C "$sub_nested" commit -q -m 'nested'
+
+git init -q -b main "$sub_origin"
+git -C "$sub_origin" config user.name Test
+git -C "$sub_origin" config user.email test@example.com
+printf 'sub v1\n' >"$sub_origin/version.txt"
+git -C "$sub_origin" add version.txt
+git -C "$sub_origin" submodule -q add "$sub_nested" nested
+git -C "$sub_origin" commit -q -m 'sub v1'
+
+git -C "$repo" submodule -q add "$sub_origin" third_party/sub
+git -C "$repo" commit -q -m 'add submodule'
+tip=$(git -C "$repo" rev-parse HEAD)
+
+run
+status_is warmed "$tip"
+[[ $(cat "$checkout/third_party/sub/version.txt") == 'sub v1' ]] || fail "submodule was not initialized"
+[[ ! -e "$checkout/third_party/sub/nested/deep.txt" ]] || fail "nested sub-submodule must not be cloned"
+alt_file=$checkout/.git/modules/third_party/sub/objects/info/alternates
+[[ -f "$alt_file" && $(cat "$alt_file") == "$repo/.git/modules/third_party/sub/objects" ]] \
+  || fail "submodule did not reuse canonical repo objects via --reference"
+
+# Bump submodule commit, dirty the prewarm submodule tree, and switch URL in .gitmodules.
+git clone -q "$sub_origin" "$sub_mirror"
+git -C "$sub_mirror" config user.name Test
+git -C "$sub_mirror" config user.email test@example.com
+printf 'sub v2\n' >"$sub_mirror/version.txt"
+git -C "$sub_mirror" add version.txt
+git -C "$sub_mirror" commit -q -m 'sub v2'
+git -C "$repo" config --file .gitmodules submodule.third_party/sub.url "$sub_mirror"
+git -C "$repo" submodule -q sync
+git -C "$repo/third_party/sub" fetch -q "$sub_mirror" main
+git -C "$repo/third_party/sub" checkout -q FETCH_HEAD
+git -C "$repo" add .gitmodules third_party/sub
+git -C "$repo" commit -q -m 'bump submodule and url'
+tip=$(git -C "$repo" rev-parse HEAD)
+printf 'dirty\n' >"$checkout/third_party/sub/version.txt"
+
+run
+status_is warmed "$tip"
+[[ $(cat "$checkout/third_party/sub/version.txt") == 'sub v2' ]] || fail "submodule did not sync URL and force-update"
+[[ ! -e "$checkout/third_party/sub/nested/deep.txt" ]] || fail "nested sub-submodule cloned on update"
+
+# Fallback without canonical .git/modules (e.g. canonical repo on a branch without the module).
+rm -rf -- "$checkout" "$repo/.git/modules" "$state/last-warmed"
+run
+status_is warmed "$tip"
+[[ $(cat "$checkout/third_party/sub/version.txt") == 'sub v2' ]] || fail "submodule fallback without canonical ref failed"
+[[ ! -f "$alt_file" ]] || fail "unexpected alternates without canonical module"
+[[ ! -e "$checkout/third_party/sub/nested/deep.txt" ]] || fail "nested sub-submodule cloned on fallback"
+printf 'ok - submodules sync non-recursively, reuse canonical objects when present, and handle URL/commit updates\n'

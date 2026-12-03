@@ -2,7 +2,10 @@
 
 `prewarm.py` builds the canonical checkout's local branch tip through the
 project's `scripts/cargo.sh`. It fetches from that checkout into a dedicated
-shared clone with a detached HEAD. The canonical checkout is read-only. Each
+shared clone with a detached HEAD. When the checked-out tip has a `.gitmodules`
+file, it syncs and updates top-level submodules non-recursively (reusing
+non-shallow object stores from the canonical checkout's `.git/modules` when
+present). The canonical checkout is read-only. Each
 project has a lock, a last-successful commit marker, a log, and a status file
 under `~/.cache/leto-maintenance/prewarm/<project>/`. A failed tip backs off
 before retrying. A deferred build remains eligible on the next trigger. The

@@ -112,6 +112,71 @@ def ensure_compression(state, value, log):
     log_event(log, f"set compression={value} on {state} and {count} existing directories")
 
 
+def submodule_entries(checkout, log):
+    gitlinks = set()
+    staged = capture(["git", "-C", str(checkout), "ls-files", "-z", "--stage"], stderr=log)
+    for entry in staged.split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        if meta.split(" ", 1)[0] == "160000":
+            gitlinks.add(path)
+    if not gitlinks:
+        return []
+    result = subprocess.run(
+        ["git", "-C", str(checkout), "config", "--file", ".gitmodules", "--null",
+         "--get-regexp", r"^submodule\..*\.path$"],
+        text=True, capture_output=True,
+    )
+    if result.returncode == 1:
+        return []
+    if result.returncode != 0:
+        if result.stderr:
+            log.write(result.stderr)
+            log.flush()
+        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+    entries = []
+    for record in result.stdout.split("\0"):
+        if not record:
+            continue
+        key, path = record.split("\n", 1)
+        name = key.removeprefix("submodule.").removesuffix(".path")
+        if path in gitlinks:
+            entries.append((name, path))
+    return entries
+
+
+def sync_submodules(repo, checkout, log):
+    gitmodules = checkout / ".gitmodules"
+    if gitmodules.is_symlink() or not gitmodules.is_file():
+        return
+    entries = submodule_entries(checkout, log)
+    if not entries:
+        return
+    git(checkout, "-c", "core.hooksPath=/dev/null", "submodule", "sync", log=log)
+    canonical_modules = (
+        Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", log=log)) / "modules"
+    ).resolve()
+    checkout_modules = (checkout / ".git/modules").resolve()
+    remaining = []
+    for name, path in entries:
+        local_module = (checkout_modules / name).resolve()
+        canonical_module = (canonical_modules / name).resolve()
+        if (local_module.is_relative_to(checkout_modules)
+                and not local_module.exists()
+                and canonical_module.is_relative_to(canonical_modules)
+                and (canonical_module / "objects").is_dir()
+                and (canonical_module / "HEAD").is_file()
+                and not (canonical_module / "shallow").exists()):
+            git(checkout, "-c", "core.hooksPath=/dev/null", "submodule", "update",
+                "--init", "--force", "--reference", str(canonical_module), "--", path, log=log)
+        else:
+            remaining.append(path)
+    if remaining:
+        git(checkout, "-c", "core.hooksPath=/dev/null", "submodule", "update",
+            "--init", "--force", "--", *remaining, log=log)
+
+
 def prepare_checkout(repo, checkout, ref, log):
     if not checkout.exists():
         git(checkout.parent, "clone", "--shared", "--no-checkout", "--no-tags", "--single-branch",
@@ -123,6 +188,7 @@ def prepare_checkout(repo, checkout, ref, log):
     tip = git(checkout, "rev-parse", "--verify", "refs/prewarm/tip^{commit}", log=log)
     git(checkout, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", "--force",
         "--no-recurse-submodules", tip, log=log)
+    sync_submodules(repo, checkout, log)
     return tip
 
 
