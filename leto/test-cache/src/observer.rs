@@ -1,8 +1,9 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use libc as c;
@@ -10,12 +11,13 @@ use serde_json::{Value, json};
 
 use crate::process;
 
-pub const PROFILE: &str = "linux-x86_64-observer-v2:binary,closure,ld-cache,proc,cgroup,null,urandom,tmp,ancestor-lookups";
+pub const PROFILE: &str = "linux-x86_64-observer-v3:binary,closure,ld-cache,proc,cgroup,null-rw,urandom,tmp,ancestor-lookups,sysfs-topo,owned-memfd";
 const AT_CWD: i32 = c::AT_FDCWD;
 
 #[derive(Clone, Copy)]
 enum Decode {
     Open,
+    Creat,
     OpenAt,
     OpenAt2,
     Metadata,
@@ -27,6 +29,8 @@ enum Decode {
     Write,
     WriteAt,
     WriteFd,
+    Truncate,
+    Ftruncate,
     Rename,
     RenameAt,
     Link,
@@ -39,6 +43,7 @@ enum Decode {
     Exec,
     ExecAt,
     Process,
+    MemfdCreate,
     Other,
 }
 
@@ -46,7 +51,7 @@ use Decode::*;
 
 const SYSCALLS: &[(c::c_long, Decode)] = &[
     (c::SYS_open, Open),
-    (c::SYS_creat, Write),
+    (c::SYS_creat, Creat),
     (c::SYS_openat, OpenAt),
     (c::SYS_openat2, OpenAt2),
     (c::SYS_stat, Metadata),
@@ -86,8 +91,8 @@ const SYSCALLS: &[(c::c_long, Decode)] = &[
     (c::SYS_lchown, Write),
     (c::SYS_fchown, WriteFd),
     (c::SYS_fchownat, WriteAt),
-    (c::SYS_truncate, Write),
-    (c::SYS_ftruncate, WriteFd),
+    (c::SYS_truncate, Truncate),
+    (c::SYS_ftruncate, Ftruncate),
     (c::SYS_utime, Write),
     (c::SYS_utimes, Write),
     (c::SYS_futimesat, WriteAt),
@@ -115,6 +120,7 @@ const SYSCALLS: &[(c::c_long, Decode)] = &[
     (c::SYS_vfork, Process),
     (c::SYS_clone, Process),
     (c::SYS_clone3, Process),
+    (c::SYS_memfd_create, MemfdCreate),
     (c::SYS_io_uring_setup, Other),
     (c::SYS_open_by_handle_at, Other),
     (c::SYS_name_to_handle_at, Other),
@@ -178,16 +184,14 @@ fn ptrace(operation: c::c_uint, pid: c::pid_t, data: *mut c::c_void) -> io::Resu
     Ok(())
 }
 
-pub fn attach(pid: c::pid_t, sandboxed: bool) -> io::Result<()> {
-    let mut options = c::PTRACE_O_TRACESECCOMP
+pub fn attach(pid: c::pid_t) -> io::Result<()> {
+    let options = c::PTRACE_O_TRACESECCOMP
         | c::PTRACE_O_TRACESYSGOOD
         | c::PTRACE_O_TRACECLONE
         | c::PTRACE_O_TRACEVFORK
         | c::PTRACE_O_TRACEFORK
-        | c::PTRACE_O_TRACEEXEC;
-    if sandboxed {
-        options |= c::PTRACE_O_EXITKILL;
-    }
+        | c::PTRACE_O_TRACEEXEC
+        | c::PTRACE_O_EXITKILL;
     ptrace(c::PTRACE_SEIZE, pid, options as usize as *mut _)
 }
 
@@ -238,6 +242,10 @@ pub struct Rules {
     pub temp: PathBuf,
     pub binary: PathBuf,
     pub libraries: Vec<PathBuf>,
+    pub sysfs_files: BTreeSet<PathBuf>,
+    pub sysfs_dirs: BTreeSet<PathBuf>,
+    pub sysfs_lookups: BTreeSet<PathBuf>,
+    pub absent_sysfs: BTreeSet<PathBuf>,
 }
 
 impl Rules {
@@ -259,6 +267,146 @@ impl Rules {
     }
 }
 
+fn is_indexed_component(name: &std::ffi::OsStr, prefix: &str) -> bool {
+    name.to_str().is_some_and(|s| {
+        s.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn is_allowed_sysfs_read(resolved: &Path, kind: PathAccess, rules: &Rules) -> bool {
+    if kind == Mutate {
+        return false;
+    }
+    if resolved.starts_with("/sys/fs/cgroup") {
+        return true;
+    }
+    if kind == Lookup
+        && matches!(
+            resolved.to_str(),
+            Some("/sys" | "/sys/devices" | "/sys/devices/system" | "/sys/class")
+        )
+    {
+        return true;
+    }
+    // Allow Lookup, ReadContent, and ListDirectory on the four permitted topology dir roots
+    // so open(dir, O_RDONLY) without O_DIRECTORY works cleanly.
+    if matches!(
+        resolved.to_str(),
+        Some(
+            "/sys/devices/system/cpu"
+                | "/sys/devices/system/node"
+                | "/sys/class/net"
+                | "/sys/class/nvme"
+        )
+    ) {
+        return true;
+    }
+    if let Ok(rel) = resolved.strip_prefix("/sys/devices/system/cpu") {
+        let mut parts = rel.components();
+        let Some(first) = parts.next() else {
+            return true;
+        };
+        let first_os = first.as_os_str();
+        if matches!(
+            first_os.to_str(),
+            Some("online" | "possible" | "present" | "isolated" | "kernel_max")
+        ) {
+            return parts.next().is_none() && matches!(kind, Lookup | ReadContent);
+        }
+        if first_os == "smt" {
+            return match parts.next() {
+                None => kind == Lookup,
+                Some(attr) => {
+                    parts.next().is_none()
+                        && matches!(attr.as_os_str().to_str(), Some("active" | "control"))
+                        && matches!(kind, Lookup | ReadContent)
+                }
+            };
+        }
+        if is_indexed_component(first_os, "cpu") {
+            return match parts.next() {
+                None => kind == Lookup,
+                Some(sub) => match sub.as_os_str().to_str() {
+                    Some("online") => {
+                        parts.next().is_none() && matches!(kind, Lookup | ReadContent)
+                    }
+                    Some("topology" | "cache") => true,
+                    _ => false,
+                },
+            };
+        }
+        return false;
+    }
+    if let Ok(rel) = resolved.strip_prefix("/sys/devices/system/node") {
+        let mut parts = rel.components();
+        let Some(first) = parts.next() else {
+            return true;
+        };
+        let first_os = first.as_os_str();
+        if matches!(
+            first_os.to_str(),
+            Some("online" | "possible" | "has_cpu" | "has_memory" | "has_normal_memory")
+        ) {
+            return parts.next().is_none() && matches!(kind, Lookup | ReadContent);
+        }
+        if is_indexed_component(first_os, "node") {
+            return match parts.next() {
+                None => kind == Lookup,
+                Some(attr) => {
+                    parts.next().is_none()
+                        && matches!(
+                            attr.as_os_str().to_str(),
+                            Some("cpulist" | "cpumap" | "distance" | "meminfo")
+                        )
+                        && matches!(kind, Lookup | ReadContent)
+                }
+            };
+        }
+        return false;
+    }
+    if matches!(
+        resolved.to_str(),
+        Some(
+            "/sys/kernel/mm/transparent_hugepage/enabled"
+                | "/sys/kernel/mm/transparent_hugepage/defrag"
+        )
+    ) {
+        return matches!(kind, Lookup | ReadContent);
+    }
+    if matches!(kind, Lookup | ReadContent) && rules.sysfs_files.contains(resolved) {
+        return true;
+    }
+    if rules.sysfs_dirs.contains(resolved) {
+        return true;
+    }
+    if kind == Lookup && rules.sysfs_lookups.contains(resolved) {
+        return true;
+    }
+    false
+}
+
+fn is_allowed_absent_system(path: &Path, resolved: &Path, kind: PathAccess, rules: &Rules) -> bool {
+    if kind == Mutate {
+        return false;
+    }
+    resolved.starts_with("/proc")
+        || resolved.starts_with("/sys/fs/cgroup")
+        || is_allowed_sysfs_read(resolved, kind, rules)
+        || rules.absent_sysfs.contains(path)
+        || rules.absent_sysfs.contains(resolved)
+}
+
+fn is_memfd_link(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.starts_with(b"/memfd:") && bytes.ends_with(b" (deleted)") && !bytes[1..].contains(&b'/')
+}
+
+fn fd_identity(pid: c::pid_t, fd: i32) -> Option<(u64, u64)> {
+    let meta = fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 #[derive(Default)]
 struct Trace {
     checkout_reads: BTreeSet<String>,
@@ -270,6 +418,7 @@ struct Trace {
     ancestor_lookups: BTreeSet<String>,
     sockets: BTreeSet<(i32, Option<bool>)>,
     executables: BTreeSet<String>,
+    owned_memfds: HashSet<(u64, u64)>,
     files: bool,
     exec: bool,
     network: bool,
@@ -291,14 +440,16 @@ impl Trace {
         }
     }
 
-    fn record_path(&mut self, access: Access, result: i64, rules: &Rules, sandboxed: bool) {
-        if sandboxed
-            && [c::EACCES, c::EPERM, c::EXDEV]
-                .iter()
-                .any(|&errno| result == -i64::from(errno))
+    fn record_path(&mut self, access: Access, result: i64, rules: &Rules) {
+        if [c::EACCES, c::EPERM, c::EXDEV]
+            .iter()
+            .any(|&errno| result == -i64::from(errno))
         {
             self.denied = true;
             self.reason.get_or_insert("sandbox access denied");
+        }
+        if access.owned_memfd {
+            return;
         }
         let path = access.path;
         let absent = result == -i64::from(c::ENOENT) || result == -i64::from(c::ENOTDIR);
@@ -310,7 +461,7 @@ impl Trace {
                     .map(|tail| PathBuf::from(format!("/proc/{}", access.pid)).join(tail))
             });
         let resolved = resolve(proc_path.as_deref().unwrap_or(&path));
-        if sandboxed && resolved.starts_with(&rules.temp) {
+        if resolved.starts_with(&rules.temp) {
             return;
         }
         if access.kind == Lookup && !absent && rules.is_ancestor(&resolved) {
@@ -354,6 +505,15 @@ impl Trace {
         .iter()
         .any(|base| resolved.starts_with(base));
         if access.kind == Mutate {
+            if access.dev_null_write_ok && resolved == Path::new("/dev/null") {
+                insert(
+                    &mut self.system_reads,
+                    &text,
+                    &mut self.system_budget,
+                    &mut self.truncated,
+                );
+                return;
+            }
             if in_checkout || !resolved.starts_with(&rules.temp) {
                 self.reason.get_or_insert("write outside TMPDIR");
                 insert(
@@ -369,11 +529,8 @@ impl Trace {
             || resolved == Path::new("/dev/null")
             || resolved == Path::new("/dev/urandom")
             || resolved.starts_with("/proc")
-            || resolved.starts_with("/sys/fs/cgroup")
-            // Shadow mode preserves ambient TERM (whereas Stage 1 strips it),
-            // so Rust libtest probes terminfo databases on every run.
-            || (!sandboxed && is_terminfo(&resolved))
-            || (system && absent)
+            || is_allowed_sysfs_read(&resolved, access.kind, rules)
+            || (absent && is_allowed_absent_system(&path, &resolved, access.kind, rules))
         {
             if system && !absent {
                 insert(
@@ -397,12 +554,14 @@ impl Trace {
             self.reason
                 .get_or_insert("read outside checkout and allowed system paths");
             if !absent {
-                let (set, budget) = if system {
-                    (&mut self.system_reads, &mut self.system_budget)
-                } else {
-                    (&mut self.other_reads, &mut self.budget)
-                };
-                insert(set, &text, budget, &mut self.truncated);
+                // Keep disallowed system reads in `other_reads` so allowed `/proc` reads
+                // never exhaust the diagnostic budget for impure paths.
+                insert(
+                    &mut self.other_reads,
+                    &text,
+                    &mut self.budget,
+                    &mut self.truncated,
+                );
             }
         }
     }
@@ -501,6 +660,13 @@ struct Access {
     path: PathBuf,
     kind: PathAccess,
     loader: bool,
+    dev_null_write_ok: bool,
+    owned_memfd: bool,
+}
+
+enum Pending {
+    Paths(Vec<Access>),
+    MemfdCreate,
 }
 
 fn read_memory(pid: c::pid_t, address: u64, bytes: &mut [u8]) -> io::Result<usize> {
@@ -614,57 +780,75 @@ fn decode(
     startup: bool,
     loader: bool,
     trace: &mut Trace,
-) -> io::Result<Vec<Access>> {
+) -> io::Result<Option<Pending>> {
     let [a, b, d, e, f, g] = arg;
     let mut paths = Vec::new();
-    let mut add = |dir, ptr, kind| -> io::Result<()> {
-        if let Some(path) = argument_path(pid, dir, ptr)? {
-            paths.push(Access {
-                pid,
-                path,
-                kind,
-                loader,
-            });
-        }
-        Ok(())
-    };
+    let owned_memfds = &trace.owned_memfds;
+    let mut add =
+        |dir, ptr, access_kind, dev_null_write_ok, fd_for_memfd: Option<i32>| -> io::Result<()> {
+            if let Some(path) = argument_path(pid, dir, ptr)? {
+                let owned_memfd = fd_for_memfd.is_some_and(|fd| {
+                    fd >= 0
+                        && is_memfd_link(&path)
+                        && fd_identity(pid, fd).is_some_and(|id| owned_memfds.contains(&id))
+                });
+                paths.push(Access {
+                    pid,
+                    path,
+                    kind: access_kind,
+                    loader,
+                    dev_null_write_ok,
+                    owned_memfd,
+                });
+            }
+            Ok(())
+        };
     match kind {
-        Open => add(AT_CWD, a, open_access(b))?,
-        OpenAt => add(a as i32, b, open_access(d))?,
+        Open => add(AT_CWD, a, open_access(b), true, None)?,
+        Creat => add(AT_CWD, a, Mutate, true, None)?,
+        OpenAt => add(a as i32, b, open_access(d), true, None)?,
         OpenAt2 => {
             let mut flags = [0; 8];
             if read_memory(pid, d, &mut flags)? != flags.len() {
                 return Err(io::Error::other("incomplete open_how"));
             }
-            add(a as i32, b, open_access(u64::from_ne_bytes(flags)))?;
+            add(
+                a as i32,
+                b,
+                open_access(u64::from_ne_bytes(flags)),
+                true,
+                None,
+            )?;
         }
-        Metadata => add(AT_CWD, a, Lookup)?,
-        MetadataAt => add(a as i32, b, Lookup)?,
-        MetadataFd if a > 2 => add(a as i32, 0, Lookup)?,
-        Read => add(AT_CWD, a, ReadContent)?,
-        ReadFd if a > 2 => add(a as i32, 0, ReadContent)?,
+        Metadata => add(AT_CWD, a, Lookup, false, None)?,
+        MetadataAt => add(a as i32, b, Lookup, false, None)?,
+        MetadataFd if a > 2 => add(a as i32, 0, Lookup, false, Some(a as i32))?,
+        Read => add(AT_CWD, a, ReadContent, false, None)?,
+        ReadFd if a > 2 => add(a as i32, 0, ReadContent, false, Some(a as i32))?,
         MetadataFd | ReadFd => {}
         ListFd => {
             // Resolve the live descriptor so dup, inheritance and fd reuse
             // do not depend on which open call originally supplied it.
-            add(a as i32, 0, ListDirectory)?;
+            add(a as i32, 0, ListDirectory, false, None)?;
             if paths.is_empty() {
                 trace
                     .reason
                     .get_or_insert("could not resolve directory listing");
             }
         }
-        Write => add(AT_CWD, a, Mutate)?,
-        WriteAt => add(a as i32, b, Mutate)?,
-        WriteFd => add(a as i32, 0, Mutate)?,
+        Write => add(AT_CWD, a, Mutate, false, None)?,
+        WriteAt => add(a as i32, b, Mutate, false, None)?,
+        WriteFd => add(a as i32, 0, Mutate, false, Some(a as i32))?,
+        Truncate => add(AT_CWD, a, Mutate, true, None)?,
+        Ftruncate => add(a as i32, 0, Mutate, true, Some(a as i32))?,
         Rename | Link => {
             let source = if matches!(kind, Rename) {
                 Mutate
             } else {
                 ReadContent
             };
-            add(AT_CWD, a, source)?;
-            add(AT_CWD, b, Mutate)?;
+            add(AT_CWD, a, source, false, None)?;
+            add(AT_CWD, b, Mutate, false, None)?;
         }
         RenameAt | LinkAt => {
             let source = if matches!(kind, RenameAt) {
@@ -672,11 +856,11 @@ fn decode(
             } else {
                 ReadContent
             };
-            add(a as i32, b, source)?;
-            add(d as i32, e, Mutate)?;
+            add(a as i32, b, source, false, None)?;
+            add(d as i32, e, Mutate, false, None)?;
         }
-        Symlink => add(AT_CWD, b, Mutate)?,
-        SymlinkAt => add(b as i32, d, Mutate)?,
+        Symlink => add(AT_CWD, b, Mutate, false, None)?,
+        SymlinkAt => add(b as i32, d, Mutate, false, None)?,
         Socket => trace.socket(a as i32, None),
         Address => address(pid, trace, b, d)?,
         SendTo => address(pid, trace, f, g)?,
@@ -690,11 +874,12 @@ fn decode(
             trace.executable(path.as_deref());
         }
         Exec | ExecAt | Process => {}
+        MemfdCreate => return Ok(Some(Pending::MemfdCreate)),
         Other => {
             trace.reason.get_or_insert("unresolved file activity");
         }
     }
-    Ok(paths)
+    Ok((!paths.is_empty()).then_some(Pending::Paths(paths)))
 }
 
 fn loader_text(pid: c::pid_t) -> Option<std::ops::Range<u64>> {
@@ -710,17 +895,11 @@ fn loader_text(pid: c::pid_t) -> Option<std::ops::Range<u64>> {
     Some(u64::from_str_radix(start, 16).ok()?..u64::from_str_radix(end, 16).ok()?)
 }
 
-pub fn collect(
-    root: c::pid_t,
-    mut rules: Rules,
-    filtered: bool,
-    sandboxed: bool,
-    notify: impl FnOnce(i32, Value),
-) {
+pub fn collect(root: c::pid_t, mut rules: Rules, filtered: bool, notify: impl FnOnce(i32, Value)) {
     rules.canonicalize();
     let mut trace = Trace::new();
     let mut notify = Some(notify);
-    let mut pending: HashMap<c::pid_t, Vec<Access>> = HashMap::new();
+    let mut pending: HashMap<c::pid_t, Pending> = HashMap::new();
     let mut exec_started = false;
     let mut loaders = HashMap::new();
     let mut descendants = BTreeSet::new();
@@ -729,14 +908,14 @@ pub fn collect(
             pending.remove(&pid);
             loaders.remove(&pid);
             descendants.remove(&pid);
-            if sandboxed && c::WIFSIGNALED(status) && c::WTERMSIG(status) == c::SIGSYS {
+            if c::WIFSIGNALED(status) && c::WTERMSIG(status) == c::SIGSYS {
                 trace.denied = true;
                 trace.reason.get_or_insert("sandbox syscall denied");
             }
             if pid == root
                 && let Some(notify) = notify.take()
             {
-                if sandboxed && !exec_started {
+                if !exec_started {
                     trace.reason.get_or_insert("sandboxed test did not start");
                 }
                 if !descendants.is_empty() {
@@ -745,15 +924,13 @@ pub fn collect(
                         .get_or_insert("descendants still running after test exit");
                 }
                 let mut evidence = trace.evidence(filtered);
-                if sandboxed && filtered {
+                if filtered {
                     evidence["denied"] = json!(trace.denied);
                     evidence["started"] = json!(exec_started);
                 }
                 notify(status, evidence);
-                if sandboxed {
-                    // EXITKILL reaps any tracees that outlived the test.
-                    return;
-                }
+                // EXITKILL reaps any tracees that outlived the test.
+                return;
             }
             continue;
         }
@@ -775,11 +952,11 @@ pub fn collect(
                     if !in_loader {
                         loaders.remove(&pid);
                     }
-                    if sandboxed && matches!(kind, ExecAt | Exec) && exec_started {
+                    if matches!(kind, ExecAt | Exec) && exec_started {
                         trace.executable(None);
                         trace.denied = true;
                         kill_tracee(pid);
-                        return Ok(Vec::new());
+                        return Ok(None);
                     }
                     decode(
                         pid,
@@ -791,21 +968,26 @@ pub fn collect(
                     )
                 });
                 match decoded {
-                    Ok(paths) if !paths.is_empty() => {
-                        if sandboxed
-                            && paths.iter().any(|access| {
-                                access.kind == Mutate
-                                    && !resolve(&access.path).starts_with(&rules.temp)
-                            })
-                        {
+                    Ok(Some(Pending::Paths(paths))) => {
+                        let disallowed_mutate = paths.iter().any(|access| {
+                            access.kind == Mutate
+                                && !access.owned_memfd
+                                && !resolve(&access.path).starts_with(&rules.temp)
+                                && !(access.dev_null_write_ok
+                                    && resolve(&access.path) == Path::new("/dev/null"))
+                        });
+                        if disallowed_mutate {
                             trace.denied = true;
                             trace.reason.get_or_insert("sandbox write outside TMPDIR");
                             kill_tracee(pid);
                         } else {
-                            pending.insert(pid, paths);
+                            pending.insert(pid, Pending::Paths(paths));
                         }
                     }
-                    Ok(_) => {}
+                    Ok(Some(Pending::MemfdCreate)) => {
+                        pending.insert(pid, Pending::MemfdCreate);
+                    }
+                    Ok(None) => {}
                     Err(_) => {
                         trace
                             .reason
@@ -838,10 +1020,22 @@ pub fn collect(
                 continue;
             }
             0 if signal == c::SIGTRAP | 0x80 => {
-                if let Some(paths) = pending.remove(&pid) {
+                if let Some(item) = pending.remove(&pid) {
                     if let Ok(regs) = registers(pid) {
-                        for access in paths {
-                            trace.record_path(access, regs.rax as i64, &rules, sandboxed);
+                        let ret = regs.rax as i64;
+                        match item {
+                            Pending::Paths(paths) => {
+                                for access in paths {
+                                    trace.record_path(access, ret, &rules);
+                                }
+                            }
+                            Pending::MemfdCreate => {
+                                if ret >= 0
+                                    && let Some(id) = fd_identity(pid, ret as i32)
+                                {
+                                    trace.owned_memfds.insert(id);
+                                }
+                            }
                         }
                     } else {
                         trace
@@ -850,7 +1044,7 @@ pub fn collect(
                     }
                 }
             }
-            0 if sandboxed && signal == c::SIGSYS => {
+            0 if signal == c::SIGSYS => {
                 if let Ok(mut regs) = registers(pid)
                     && regs.orig_rax == c::SYS_socket as u64
                 {
@@ -884,17 +1078,6 @@ pub fn collect(
     }
 }
 
-fn is_terminfo(path: &Path) -> bool {
-    [
-        "/etc/terminfo",
-        "/usr/share/terminfo",
-        "/lib/terminfo",
-        "/usr/lib/terminfo",
-    ]
-    .iter()
-    .any(|base| path.starts_with(base))
-}
-
 fn kill_tracee(pid: c::pid_t) {
     // SAFETY: the positive PID is a live, stopped tracee.
     unsafe { c::kill(pid, c::SIGKILL) };
@@ -904,42 +1087,49 @@ fn kill_tracee(pid: c::pid_t) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn observer_records_paths_and_classifies_independently_of_log_budget() {
-        let rules = Rules {
+    fn test_rules() -> Rules {
+        Rules {
             checkout: "/fake-checkout".into(),
             temp: "/tmp".into(),
             binary: "/fake-checkout/bin".into(),
             libraries: vec![],
-        };
-        let mut trace = Trace::new();
-        let read = |p: &str| Access {
+            sysfs_files: BTreeSet::from([PathBuf::from(
+                "/sys/devices/pci0000:80/0000:80:01.3/numa_node",
+            )]),
+            sysfs_dirs: BTreeSet::new(),
+            sysfs_lookups: BTreeSet::new(),
+            absent_sysfs: BTreeSet::from([PathBuf::from("/sys/class/net/lo/device/numa_node")]),
+        }
+    }
+
+    fn access(p: &str, kind: PathAccess) -> Access {
+        Access {
             pid: 0,
             path: p.into(),
-            kind: ReadContent,
+            kind,
             loader: false,
-        };
+            dev_null_write_ok: false,
+            owned_memfd: false,
+        }
+    }
+
+    #[test]
+    fn observer_records_paths_and_classifies_independently_of_log_budget() {
+        let rules = test_rules();
+        let mut trace = Trace::new();
+        // Absent probes on non-allowlisted system paths are impure, not silently pure.
         trace.record_path(
-            read("/etc/leto-missing"),
+            access("/etc/leto-missing", ReadContent),
             -i64::from(c::ENOENT),
             &rules,
-            false,
         );
-        assert_eq!(trace.evidence(true)["class"], "pure");
-        trace.record_path(read("/fake-checkout/fixture"), 0, &rules, false);
+        assert_eq!(trace.evidence(true)["class"], "other");
+
+        let mut trace = Trace::new();
+        trace.record_path(access("/fake-checkout/fixture", ReadContent), 0, &rules);
         assert_eq!(trace.evidence(true)["class"], "files");
         trace.budget = 0;
-        trace.record_path(
-            Access {
-                pid: 0,
-                path: "/outside".into(),
-                kind: Mutate,
-                loader: false,
-            },
-            0,
-            &rules,
-            false,
-        );
+        trace.record_path(access("/outside", Mutate), 0, &rules);
         assert_eq!(trace.evidence(true)["class"], "other");
         assert_eq!(trace.evidence(true)["truncated"], true);
         trace.executable(Some(Path::new("/usr/bin/true")));
@@ -949,53 +1139,100 @@ mod tests {
     }
 
     #[test]
-    fn shadow_mode_allows_readonly_terminfo_but_stage1_and_writes_stay_impure() {
-        let rules = Rules {
-            checkout: "/fake-checkout".into(),
-            temp: "/tmp".into(),
-            binary: "/fake-checkout/bin".into(),
-            libraries: vec![],
-        };
-        let access = |p: &str, kind| Access {
-            pid: 0,
-            path: p.into(),
-            kind,
-            loader: false,
-        };
-
-        // Shadow mode: read-only terminfo lookups stay pure.
-        let mut shadow = Trace::new();
-        for path in [
-            "/etc/terminfo",
-            "/usr/share/terminfo",
-            "/usr/share/terminfo/d/dumb",
-            "/lib/terminfo/x/xterm-256color",
-            "/usr/lib/terminfo/x/xterm",
+    fn observer_allows_static_sysfs_topology_and_rejects_volatile_sysfs() {
+        let rules = test_rules();
+        let mut trace = Trace::new();
+        for (path, kind) in [
+            ("/sys/devices/system/cpu", ReadContent),
+            ("/sys/devices/system/cpu", ListDirectory),
+            ("/sys/devices/system/cpu/online", ReadContent),
+            ("/sys/devices/system/cpu/cpu0/topology/core_id", ReadContent),
+            ("/sys/devices/system/cpu/cpu0/cache/index3/id", ReadContent),
+            ("/sys/devices/system/node", ListDirectory),
+            ("/sys/devices/system/node/online", ReadContent),
+            ("/sys/devices/system/node/node0/cpulist", ReadContent),
+            ("/sys/devices/system/node/node0/distance", ReadContent),
+            ("/sys/devices/system/node/node0/meminfo", ReadContent),
+            ("/sys/class/net", ReadContent),
+            ("/sys/class/nvme", ListDirectory),
+            (
+                "/sys/devices/pci0000:80/0000:80:01.3/numa_node",
+                ReadContent,
+            ),
         ] {
-            shadow.record_path(access(path, ReadContent), 0, &rules, false);
+            trace.record_path(access(path, kind), 0, &rules);
         }
-        let ev = shadow.evidence(true);
-        assert_eq!(ev["class"], "pure");
-        assert!(ev["reason"].is_null());
+        trace.record_path(
+            access("/sys/class/net/lo/device/numa_node", ReadContent),
+            -i64::from(c::ENOENT),
+            &rules,
+        );
+        let ev = trace.evidence(true);
+        assert_eq!(ev["class"], "pure", "{ev}");
+        assert!(ev["reason"].is_null(), "{ev}");
 
-        // Shadow mode: writing to terminfo is still impure.
-        shadow.record_path(
-            access("/usr/share/terminfo/d/dumb", Mutate),
+        // Volatile sysfs paths and unkeyed device paths must stay impure.
+        for bad in [
+            "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            "/sys/devices/system/cpu/cpu0/cpuidle/state0/usage",
+            "/sys/devices/system/node/node0/vmstat",
+            "/sys/devices/pci0000:80/0000:80:01.3/statistics/rx_bytes",
+            "/usr/share/terminfo/d/dumb",
+        ] {
+            let mut bad_trace = Trace::new();
+            bad_trace.record_path(access(bad, ReadContent), 0, &rules);
+            let ev = bad_trace.evidence(true);
+            assert_eq!(ev["class"], "other", "{bad}: {ev}");
+            assert!(
+                ev["other_reads"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.as_str() == Some(bad)),
+                "disallowed sysfs path {bad} should appear in other_reads: {ev}"
+            );
+        }
+
+        // Unkeyed absent numa_node probe is impure.
+        let mut unkeyed_absent = Trace::new();
+        unkeyed_absent.record_path(
+            access("/sys/class/net/veth99/device/numa_node", ReadContent),
+            -i64::from(c::ENOENT),
+            &rules,
+        );
+        assert_eq!(unkeyed_absent.evidence(true)["class"], "other");
+    }
+
+    #[test]
+    fn observer_allows_dev_null_open_truncate_and_owned_memfd_only() {
+        let rules = test_rules();
+        let mut trace = Trace::new();
+        trace.record_path(
+            Access {
+                dev_null_write_ok: true,
+                ..access("/dev/null", Mutate)
+            },
             0,
             &rules,
-            false,
         );
-        assert_eq!(shadow.evidence(true)["class"], "other");
-        assert_eq!(shadow.evidence(true)["reason"], "write outside TMPDIR");
-
-        // Stage 1 (sandboxed): terminfo reads remain impure.
-        let mut stage1 = Trace::new();
-        stage1.record_path(
-            access("/usr/share/terminfo/d/dumb", ReadContent),
+        trace.record_path(
+            Access {
+                owned_memfd: true,
+                ..access("/memfd:test (deleted)", Mutate)
+            },
             0,
             &rules,
-            true,
         );
-        assert_eq!(stage1.evidence(true)["class"], "other");
+        assert_eq!(trace.evidence(true)["class"], "pure");
+
+        // Non-open/truncate mutation (e.g. chmod/unlink) on /dev/null stays impure.
+        let mut bad_null = Trace::new();
+        bad_null.record_path(access("/dev/null", Mutate), 0, &rules);
+        assert_eq!(bad_null.evidence(true)["class"], "other");
+
+        // Unowned memfd stays impure.
+        let mut bad_memfd = Trace::new();
+        bad_memfd.record_path(access("/memfd:foreign (deleted)", ReadContent), 0, &rules);
+        assert_eq!(bad_memfd.evidence(true)["class"], "other");
     }
 }

@@ -16,7 +16,6 @@ const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 const LAUNCH_FAILED: i32 = -1;
-const RETRY_UNFILTERED: i32 = -2;
 const SANDBOX_UNAVAILABLE: i32 = -3;
 const FILTER_INSTALLED: u8 = 1;
 const FILTER_UNAVAILABLE: u8 = 2;
@@ -232,26 +231,14 @@ pub fn finish(status: i32) -> ! {
     std::process::exit(128 + sig);
 }
 
-fn run_plain(
-    signals: &Signals,
-    command: &mut Option<Command>,
-    evidence: &str,
-) -> io::Result<(i32, Value)> {
+pub fn run_plain(command: &mut Option<Command>) -> io::Result<i32> {
+    let signals = Signals::new()?;
     let pid = signals.fork(true)?;
     if pid == 0 {
         exec(command.take().unwrap());
     }
     command.take();
-    Ok((wait(pid, 0)?.1, json!(evidence)))
-}
-
-pub fn run(command: &mut Option<Command>, rules: Option<Rules>) -> io::Result<(i32, Value)> {
-    let signals = Signals::new()?;
-    let Some(rules) = rules else {
-        return run_plain(&signals, command, "unsampled");
-    };
-    run_observed(command, &signals, rules, None)?
-        .ok_or_else(|| io::Error::other("observer unavailable"))
+    Ok(wait(pid, 0)?.1)
 }
 
 pub fn run_sandbox(
@@ -259,20 +246,12 @@ pub fn run_sandbox(
     rules: Rules,
     launch: &sandbox::Launch<'_>,
 ) -> io::Result<Option<(i32, Value)>> {
-    run_observed(command, &Signals::new()?, rules, Some(launch))
-}
-
-fn run_observed(
-    command: &mut Option<Command>,
-    signals: &Signals,
-    rules: Rules,
-    launch: Option<&sandbox::Launch<'_>>,
-) -> io::Result<Option<(i32, Value)>> {
+    let signals = Signals::new()?;
     let (send, receive) = UnixStream::pair()?;
     let monitor = signals.fork(false)?;
     if monitor == 0 {
         drop(receive);
-        observe(command.take().unwrap(), signals, rules, send, launch);
+        observe(&signals, rules, send, launch);
     }
     drop(send);
     let saved = command.take();
@@ -286,15 +265,9 @@ fn run_observed(
         return Err(error);
     }
     let status = i32::from_ne_bytes(raw);
-    if matches!(
-        status,
-        LAUNCH_FAILED | RETRY_UNFILTERED | SANDBOX_UNAVAILABLE
-    ) {
+    if matches!(status, LAUNCH_FAILED | SANDBOX_UNAVAILABLE) {
         *command = saved;
         let _ = wait(monitor, 0);
-        if status == RETRY_UNFILTERED {
-            return run_plain(signals, command, "unavailable").map(Some);
-        }
         if status == SANDBOX_UNAVAILABLE {
             return Ok(None);
         }
@@ -311,13 +284,7 @@ fn run_observed(
     Ok(Some((status, evidence)))
 }
 
-fn observe(
-    command: Command,
-    signals: &Signals,
-    rules: Rules,
-    report: UnixStream,
-    launch: Option<&sandbox::Launch<'_>>,
-) -> ! {
+fn observe(signals: &Signals, rules: Rules, report: UnixStream, launch: &sandbox::Launch<'_>) -> ! {
     if let Ok((mut start, mut child)) = UnixStream::pair()
         && let Ok(pid) = signals.fork(true)
     {
@@ -326,17 +293,15 @@ fn observe(
             drop(start);
             let mut requested = [0];
             let attached = child.read_exact(&mut requested).is_ok() && requested[0] != 0;
-            let mode = match launch {
-                Some(launch) if attached => {
-                    match launch.prepare(&rules).and_then(|()| observer::install()) {
-                        Ok(()) => FILTER_INSTALLED,
-                        Err(_) => FILTER_UNAVAILABLE,
-                    }
-                }
-                Some(_) => FILTER_UNAVAILABLE,
-                None if !attached => 0,
-                None if observer::install().is_ok() => FILTER_INSTALLED,
-                None => FILTER_UNAVAILABLE,
+            let mode = if attached
+                && launch
+                    .prepare(&rules)
+                    .and_then(|()| observer::install())
+                    .is_ok()
+            {
+                FILTER_INSTALLED
+            } else {
+                FILTER_UNAVAILABLE
             };
             // SAFETY: write uses a live fd and one initialized byte. It
             // avoids sendto, which the new filter would stop before the
@@ -347,10 +312,7 @@ fn observe(
                 unsafe { libc::_exit(0) };
             }
             drop(child);
-            if let Some(launch) = launch {
-                launch.exec();
-            }
-            exec(command);
+            launch.exec();
         }
         drop(child);
         // SAFETY: the monitor has no standard I/O after forking the test.
@@ -360,7 +322,7 @@ fn observe(
             libc::close(libc::STDOUT_FILENO);
             libc::close(libc::STDERR_FILENO);
         }
-        let attached = observer::attach(pid, launch.is_some()).is_ok();
+        let attached = observer::attach(pid).is_ok();
         let _ = start.write_all(&[u8::from(attached)]);
         let mut mode = [0];
         let _ = start.read_exact(&mut mode);
@@ -370,16 +332,9 @@ fn observe(
                 pid,
                 rules,
                 mode[0] == FILTER_INSTALLED,
-                launch.is_some(),
                 |status, evidence| {
-                    // A failed seccomp installation can leave no_new_privs set.
-                    // Re-launch from the unfiltered runner before any test code runs.
                     let status = if mode[0] == FILTER_UNAVAILABLE && libc::WIFEXITED(status) {
-                        if launch.is_some() {
-                            SANDBOX_UNAVAILABLE
-                        } else {
-                            RETRY_UNFILTERED
-                        }
+                        SANDBOX_UNAVAILABLE
                     } else {
                         status
                     };
@@ -387,7 +342,7 @@ fn observe(
                 },
             );
         } else if let Ok((_, status)) = wait(pid, 0) {
-            let status = if launch.is_some() && libc::WIFEXITED(status) {
+            let status = if libc::WIFEXITED(status) {
                 SANDBOX_UNAVAILABLE
             } else {
                 status

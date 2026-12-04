@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 
 use libc as c;
 
-use crate::{observer::Rules, process::Capture, store};
+use crate::{key::SeedHome, observer::Rules, process::Capture, store};
 
 const EXECUTE: u64 = 1 << 0;
+const WRITE_FILE: u64 = 1 << 1;
 const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
+const TRUNCATE: u64 = 1 << 14;
 const IOCTL_DEV: u64 = 1 << 15;
 const HANDLED_FS: u64 = (IOCTL_DEV << 1) - 1;
 const TEMP_RIGHTS: u64 = HANDLED_FS & !(EXECUTE | IOCTL_DEV);
@@ -25,8 +27,26 @@ const SYSTEM_PATHS: &[(&str, u64)] = &[
     ("/etc/ld.so.cache", READ_FILE),
     ("/proc", READ_FILE | READ_DIR),
     ("/sys/fs/cgroup", READ_FILE | READ_DIR),
-    ("/dev/null", READ_FILE),
+    ("/dev/null", READ_FILE | WRITE_FILE | TRUNCATE),
     ("/dev/urandom", READ_FILE),
+    ("/sys/devices/system/cpu", READ_DIR),
+    ("/sys/devices/system/cpu/online", READ_FILE),
+    ("/sys/devices/system/cpu/possible", READ_FILE),
+    ("/sys/devices/system/cpu/present", READ_FILE),
+    ("/sys/devices/system/cpu/isolated", READ_FILE),
+    ("/sys/devices/system/cpu/kernel_max", READ_FILE),
+    ("/sys/devices/system/cpu/smt/active", READ_FILE),
+    ("/sys/devices/system/cpu/smt/control", READ_FILE),
+    ("/sys/devices/system/node", READ_DIR),
+    ("/sys/devices/system/node/online", READ_FILE),
+    ("/sys/devices/system/node/possible", READ_FILE),
+    ("/sys/devices/system/node/has_cpu", READ_FILE),
+    ("/sys/devices/system/node/has_memory", READ_FILE),
+    ("/sys/devices/system/node/has_normal_memory", READ_FILE),
+    ("/sys/kernel/mm/transparent_hugepage/enabled", READ_FILE),
+    ("/sys/kernel/mm/transparent_hugepage/defrag", READ_FILE),
+    ("/sys/class/net", READ_DIR),
+    ("/sys/class/nvme", READ_DIR),
 ];
 
 const KILLED_SYSCALLS: &[c::c_long] = &[
@@ -40,10 +60,20 @@ const KILLED_SYSCALLS: &[c::c_long] = &[
     c::SYS_seccomp,
 ];
 
-pub fn key(shadow: blake3::Hash) -> blake3::Hash {
+pub fn key(base: blake3::Hash) -> blake3::Hash {
     let mut profile = blake3::Hasher::new_derive_key("leto test cache stage 1 profile");
-    profile.update(b"v1:metadata-observer,filtered-env,null-stdin,execveat-once,socket-eacces");
-    for rights in [HANDLED_FS, TEMP_RIGHTS, HANDLED_NET, SCOPED, MIN_ABI as u64] {
+    profile.update(
+        b"v2:metadata-observer,filtered-env,null-stdin,execveat-once,socket-eacces,sysfs-topo,dev-null-write,owned-memfd,seed-home",
+    );
+    for rights in [
+        HANDLED_FS,
+        TEMP_RIGHTS,
+        HANDLED_NET,
+        SCOPED,
+        MIN_ABI as u64,
+        WRITE_FILE,
+        TRUNCATE,
+    ] {
         profile.update(&rights.to_le_bytes());
     }
     for (path, rights) in SYSTEM_PATHS {
@@ -57,7 +87,7 @@ pub fn key(shadow: blake3::Hash) -> blake3::Hash {
         profile.update(&instruction.k.to_le_bytes());
     }
     let mut hash = blake3::Hasher::new_derive_key("leto test cache stage 1 result key");
-    hash.update(shadow.as_bytes());
+    hash.update(base.as_bytes());
     hash.update(profile.finalize().as_bytes());
     hash.finalize()
 }
@@ -90,6 +120,13 @@ pub fn check_abi() -> io::Result<()> {
 struct PathRule {
     allowed_access: u64,
     parent_fd: c::c_int,
+}
+
+fn is_indexed_dir(name: &std::ffi::OsStr, prefix: &str) -> bool {
+    name.to_str().is_some_and(|s| {
+        s.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 fn restrict_files(rules: &Rules, executable: &File) -> io::Result<()> {
@@ -138,6 +175,13 @@ fn restrict_files(rules: &Rules, executable: &File) -> io::Result<()> {
         }
         Ok(())
     };
+    let allow_optional = |path: &Path, access: u64| -> io::Result<()> {
+        match open_path(path) {
+            Ok(file) => allow(&file, access),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
     allow(executable, READ_FILE | EXECUTE)?;
     for path in &rules.libraries {
         let access = if path == Path::new(crate::key::LOADER) {
@@ -148,11 +192,36 @@ fn restrict_files(rules: &Rules, executable: &File) -> io::Result<()> {
         allow(&open_path(path)?, access)?;
     }
     for &(path, access) in SYSTEM_PATHS {
-        match open_path(Path::new(path)) {
-            Ok(file) => allow(&file, access)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        allow_optional(Path::new(path), access)?;
+    }
+    // Grant only static CPU topology/cache subtrees so volatile cpufreq/cpuidle stay blocked.
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            if is_indexed_dir(&entry.file_name(), "cpu") {
+                let cpu = entry.path();
+                allow_optional(&cpu.join("topology"), READ_FILE | READ_DIR)?;
+                allow_optional(&cpu.join("cache"), READ_FILE | READ_DIR)?;
+                allow_optional(&cpu.join("online"), READ_FILE)?;
+            }
         }
+    }
+    // Grant only node topology attributes (not vmstat/numastat/compact).
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/node") {
+        for entry in entries.flatten() {
+            if is_indexed_dir(&entry.file_name(), "node") {
+                let node = entry.path();
+                for attr in ["cpulist", "cpumap", "distance", "meminfo"] {
+                    allow_optional(&node.join(attr), READ_FILE)?;
+                }
+            }
+        }
+    }
+    // Grant only the exact pinned sysfs files and directories from the keyed host topology snapshot.
+    for path in &rules.sysfs_files {
+        allow_optional(path, READ_FILE)?;
+    }
+    for path in &rules.sysfs_dirs {
+        allow_optional(path, READ_DIR)?;
     }
     allow(&open_path(&rules.temp)?, TEMP_RIGHTS)?;
     // SAFETY: the ruleset descriptor is live and no_new_privs is required before applying it.
@@ -217,9 +286,70 @@ impl Temp {
     }
 }
 
+fn make_removable(dir: &Path) {
+    fn chmod_tree(dir_fd: c::c_int) {
+        // SAFETY: fchmod operates on the pinned directory fd without following symlinks.
+        unsafe { c::fchmod(dir_fd, 0o700) };
+        let dup_fd = unsafe { c::fcntl(dir_fd, c::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return;
+        }
+        let dirp = unsafe { c::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            unsafe { c::close(dup_fd) };
+            return;
+        }
+        let mut names = Vec::new();
+        loop {
+            let entry = unsafe { c::readdir(dirp) };
+            if entry.is_null() {
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name != b"." && name != b".." {
+                names.push(name.to_vec());
+            }
+        }
+        unsafe { c::closedir(dirp) };
+        for name in names {
+            let Ok(cname) = CString::new(name) else {
+                continue;
+            };
+            let child = unsafe {
+                c::openat(
+                    dir_fd,
+                    cname.as_ptr(),
+                    c::O_RDONLY | c::O_DIRECTORY | c::O_NOFOLLOW | c::O_CLOEXEC,
+                )
+            };
+            if child >= 0 {
+                chmod_tree(child);
+                unsafe { c::close(child) };
+            }
+        }
+    }
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return;
+    };
+    let fd = unsafe {
+        c::openat(
+            c::AT_FDCWD,
+            cpath.as_ptr(),
+            c::O_RDONLY | c::O_DIRECTORY | c::O_NOFOLLOW | c::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        chmod_tree(fd);
+        unsafe { c::close(fd) };
+    }
+}
+
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if fs::remove_dir_all(&self.0).is_err() {
+            make_removable(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -237,9 +367,19 @@ impl<'a> Launch<'a> {
         args: &[OsString],
         mut environment: BTreeMap<OsString, OsString>,
         temp: &Path,
+        seed_home: Option<&SeedHome>,
         capture: &'a Capture,
     ) -> io::Result<Self> {
         environment.insert("TMPDIR".into(), temp.as_os_str().to_owned());
+        if let Some(seed) = seed_home {
+            let home_dir = temp.join("home");
+            seed.materialize(&home_dir)?;
+            let home_os = home_dir.into_os_string();
+            environment.insert("HOME".into(), home_os.clone());
+            for alias in &seed.aliases {
+                environment.insert(alias.clone(), home_os.clone());
+            }
+        }
         let argv = std::iter::once(binary.as_os_str())
             .chain(args.iter().map(OsString::as_os_str))
             .map(|arg| CString::new(arg.as_bytes()))

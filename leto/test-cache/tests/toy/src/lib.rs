@@ -158,4 +158,68 @@ mod tests {
         eprintln!("exit stderr");
         process::exit(37);
     }
+
+    #[test]
+    #[ignore]
+    fn sysfs_topology() {
+        let _ = std::fs::read_dir("/sys/devices/system/cpu").unwrap().count();
+        let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap();
+        assert!(!online.trim().is_empty());
+        let _ = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/core_id");
+        let _ = std::fs::read_to_string("/sys/devices/system/node/online");
+        let _ = std::fs::read_to_string("/sys/devices/system/node/node0/cpulist");
+        let _ = std::fs::read_to_string("/sys/devices/system/node/node0/meminfo");
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            for entry in entries.flatten() {
+                let _ = std::fs::read_to_string(entry.path().join("device/numa_node"));
+            }
+        }
+        println!("topology ok");
+    }
+
+    #[test]
+    #[ignore]
+    fn sysfs_volatile() {
+        // Non-allowlisted sysfs attribute must remain impure.
+        let _ = std::fs::read_to_string("/sys/devices/system/node/node0/vmstat");
+        println!("volatile read attempted");
+    }
+
+    #[test]
+    #[ignore]
+    fn dev_null_write() {
+        let mut f = std::fs::File::create("/dev/null").unwrap();
+        f.write_all(b"discarded").unwrap();
+        // Linux returns EINVAL for ftruncate on character devices; exercise the syscall too.
+        let _ = f.set_len(0);
+        println!("dev_null ok");
+    }
+
+    #[test]
+    #[ignore]
+    fn owned_memfd() {
+        unsafe extern "C" {
+            fn memfd_create(name: *const i8, flags: u32) -> i32;
+            fn ftruncate(fd: i32, length: i64) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+        let fd = unsafe { memfd_create(c"toy-memfd".as_ptr(), 1) };
+        assert!(fd > 2);
+        assert_eq!(unsafe { ftruncate(fd, 64) }, 0);
+        unsafe { close(fd) };
+        println!("memfd ok");
+    }
+
+    #[test]
+    #[ignore]
+    fn seeded_home() {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let alias = std::path::PathBuf::from(std::env::var_os("MARKETS_FIXTURE_HOME").unwrap());
+        assert_eq!(home, alias);
+        let cfg = std::fs::read_to_string(home.join("data/cfg.json")).unwrap();
+        let scratch = home.join("data/output.txt");
+        std::fs::write(&scratch, format!("wrote:{cfg}")).unwrap();
+        assert_eq!(std::fs::read_to_string(&scratch).unwrap(), format!("wrote:{cfg}"));
+        println!("seeded:{cfg}");
+    }
 }

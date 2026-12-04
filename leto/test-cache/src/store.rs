@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub fn clock() -> Duration {
     SystemTime::now()
@@ -28,17 +28,11 @@ pub fn day(seconds: u64) -> String {
 }
 
 pub fn root() -> io::Result<PathBuf> {
-    root_for("v0")
-}
-
-pub fn root_for(version: &str) -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("LETO_TEST_CACHE_DIR") {
         return Ok(path.into());
     }
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
-    Ok(PathBuf::from(home)
-        .join(".cache/leto-test-results")
-        .join(version))
+    Ok(PathBuf::from(home).join(".cache/leto-test-results/v1"))
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -51,6 +45,16 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    pub fn from_raw(dev: u64, ino: u64, size: u64, mtime: (i64, i64), ctime: (i64, i64)) -> Self {
+        Self {
+            dev,
+            ino,
+            size,
+            mtime,
+            ctime,
+        }
+    }
+
     pub fn from_meta(meta: &Metadata) -> Self {
         Self {
             dev: meta.dev(),
@@ -159,35 +163,16 @@ pub fn append(mut file: &File, value: &Value) -> io::Result<()> {
     if line.len() >= 4096 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "oversized shadow record",
+            "oversized test cache record",
         ));
     }
     line.push(b'\n');
     loop {
         match file.write(&line) {
             Ok(n) if n == line.len() => return Ok(()),
-            Ok(_) => return Err(io::Error::other("short shadow log write")),
+            Ok(_) => return Err(io::Error::other("short test cache log write")),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
-        }
-    }
-}
-
-pub fn error(root: Option<&Path>, binary: &Path, error: &io::Error) {
-    let now = clock();
-    let fallback = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".cache/leto-test-results/v0"));
-    let utc_day = day(now.as_secs());
-    let record = json!({
-        "time_ns": now.as_nanos() as u64,
-        "binary": clipped(&binary.to_string_lossy(), 480),
-        "error": clipped(&error.to_string(), 480),
-    });
-    for path in root.into_iter().chain(fallback.as_deref()) {
-        if let Ok(file) = log_file(path, "errors", &utc_day)
-            && append(&file, &record).is_ok()
-        {
-            return;
         }
     }
 }
@@ -199,6 +184,7 @@ pub fn clipped(value: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn digest_memo_skips_recent_files_and_invalidates_rewrites() -> io::Result<()> {

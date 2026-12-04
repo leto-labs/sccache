@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("shadow_report", ROOT / "report.py")
+spec = importlib.util.spec_from_file_location("test_cache_report", ROOT / "report.py")
 report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
@@ -48,54 +48,41 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stdout.strip(), report.gate_summary(run))
 
-    def test_checkout_ancestor_lookups_stay_pure(self):
-        row = {"worktree": "/home/u/.t3/worktrees/p/lane"}
-        lookups = {"class": "other", "reason": "read outside checkout and allowed system paths",
-                   "other_reads": ["/", "/home", "/home/u/.t3/worktrees/p"], "checkout_reads": []}
-        self.assertEqual(report.observed_class(row, lookups), "pure")
-        self.assertEqual(report.observed_class(row, {**lookups, "checkout_reads": ["/x"]}), "files")
-        foreign = {**lookups, "other_reads": ["/home/u/.aws/credentials"]}
-        self.assertEqual(report.observed_class(row, foreign), "other")
-        self.assertEqual(report.observed_class(row, {**lookups, "outside_writes": ["/var/x"]}), "other")
-        listing = {**lookups, "ancestor_lookups": ["/home"], "other_reads": ["/home"]}
-        self.assertEqual(report.observed_class(row, listing), "other")
-
-    def test_cancelled_runs_are_not_nondeterminism(self):
-        cancelled = report.mismatch_class(("p", "b", "t"), set(), (("signal", 2),), (("exit", 0),))
-        self.assertEqual(cancelled, "cancelled run")
-        flaky = report.mismatch_class(("p", "b", "t"), set(), (("exit", 101),), (("exit", 0),))
-        self.assertEqual(flaky, "unclassified nondeterminism")
-
-    def test_weekly_fixture(self):
-        fixture = ROOT / "tests/fixtures/shadow.jsonl"
-        rows = [json.loads(line) for line in fixture.read_text().splitlines()]
-        day = 86_400 * report.NS
+    def test_active_summary_and_weekly_report(self):
+        rows = [
+            {
+                "project": "markets-rs", "worktree": "/wt", "binary_id": "backtest",
+                "run_id": "active-1", "test": f"t{i}", "time_ns": 100 + i,
+                "duration_ns": 1_000_000, "setup_ns": 100_000,
+                "outcome": {"exit": 0},
+                "cache": {"mode": "active", "action": action, "verification": ver, "quarantined": False},
+            }
+            for i, (action, ver) in enumerate([
+                ("stored", None),
+                ("replayed", None),
+                ("verified", "matched"),
+                ("impure", None),
+            ])
+        ]
         benchmark = {
             "gate_budget_reference_s": 235,
             "runs": [
-                {"mode": "plain", "wall_s": 98, "pair": 1},
-                {"mode": "plain", "wall_s": 102, "pair": 2},
-                {"mode": "default", "wall_s": 106, "pair": 1},
+                {"mode": "plain", "wall_s": 100, "pair": 1},
+                {"mode": "active", "wall_s": 40, "pair": 1},
             ],
         }
-        result = report.aggregate(rows, 10 * day, 17 * day, [("toy", "toy", "flake")], benchmark)
-        self.assertEqual(result["totals"]["would_be"]["same_outcome"], {"count": 6, "seconds": 12.0})
-        self.assertEqual(result["totals"]["would_be"]["stage1"], {"count": 2, "seconds": 4.0})
-        self.assertEqual(result["totals"]["would_be"]["stage2_additional"], {"count": 1, "seconds": 2.0})
-        self.assertEqual(result["rebuilds"], {"rebuilds": 2, "byte_identical": 1, "rate": 0.5})
-        self.assertEqual(result["mismatches"][0]["test"], "flake")
-        self.assertEqual(result["mismatches"][0]["classification"], "known flake")
-        tests = {test["test"]: test for test in result["tests"]}
-        self.assertIs(tests["pure"]["stable"], True)
-        self.assertIs(tests["unstable"]["stable"], False)
-        self.assertIsNone(tests["expired"]["stable"])
-        self.assertEqual(result["benchmark"]["modes"]["default"]["added_wall_s"], 8)
-        result["runner_errors"] = 0
+        result = report.aggregate(map(report.slim, rows), 0, 1_000, benchmark)
+        self.assertEqual(result["stage1"]["totals"]["passed"], 4)
+        self.assertEqual(result["stage1"]["totals"]["replayed"], 1)
+        self.assertEqual(result["stage1"]["totals"]["verified"], 1)
+        self.assertEqual(result["stage1"]["totals"]["stored"], 1)
+        self.assertEqual(result["stage1"]["totals"]["impure"], 1)
+        self.assertEqual(result["benchmark"]["modes"]["active"]["added_wall_s"], -60)
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
-            report.write_report(output, "2026-W47", result)
-            self.assertEqual((output / "latest.json").readlink(), Path("2026-W47.json"))
-            self.assertIn("known flake", (output / "latest.md").read_text())
+            report.write_report(output, "2026-W49", result)
+            self.assertEqual((output / "latest.json").readlink(), Path("2026-W49.json"))
+            self.assertIn("markets-rs", (output / "latest.md").read_text())
 
 
 if __name__ == "__main__":

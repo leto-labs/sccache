@@ -17,24 +17,46 @@ const VERIFICATION_FAILED: i32 = 125 << 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    Active,
     Replay,
     Gate,
 }
 
 impl Mode {
-    pub fn selected() -> Option<Self> {
-        match env::var("LETO_TEST_CACHE").as_deref() {
-            Ok("replay") => Some(Self::Replay),
-            Ok("gate") => Some(Self::Gate),
-            _ => None,
+    pub fn selected() -> Result<Option<Self>, String> {
+        match env::var("LETO_TEST_CACHE") {
+            Err(env::VarError::NotPresent) => Ok(Some(Self::Active)),
+            Ok(value) => match value.as_str() {
+                "" | "active" | "on" => Ok(Some(Self::Active)),
+                "replay" => Ok(Some(Self::Replay)),
+                "gate" => Ok(Some(Self::Gate)),
+                "off" => Ok(None),
+                other => Err(format!("unsupported LETO_TEST_CACHE mode {other:?}")),
+            },
+            Err(env::VarError::NotUnicode(_)) => {
+                Err("LETO_TEST_CACHE must be valid UTF-8".to_owned())
+            }
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
+            Self::Active => "active",
             Self::Replay => "replay",
             Self::Gate => "gate",
         }
+    }
+
+    pub fn writes_store(self) -> bool {
+        matches!(self, Self::Active | Self::Gate)
+    }
+
+    pub fn verifies_hits(self) -> bool {
+        matches!(self, Self::Active | Self::Gate)
+    }
+
+    fn strict_log(self) -> bool {
+        self == Self::Gate
     }
 }
 
@@ -46,7 +68,7 @@ pub fn run(
     mode: Mode,
     start: Instant,
 ) -> io::Result<i32> {
-    let root = require_gate_log(command, mode, store::root_for("v1"))?;
+    let root = require_gate_log(command, mode, store::root())?;
     let now = store::clock();
     let checkout = checkout()?;
     let project = env::var_os("LETO_TEST_CACHE_PROJECT")
@@ -74,48 +96,76 @@ pub fn run(
         mode,
         store::log_file(&root, "runs", &store::day(now.as_secs())),
     )?;
-    let eligible = first_attempt()
-        && !env::var_os("LLVM_PROFILE_FILE").is_some_and(|value| !value.is_empty())
-        && binary.as_os_str().as_bytes().contains(&b'/');
-    // Log a real outcome even when the key cannot be built or this attempt is ineligible.
-    let keys = if eligible {
-        match key::stage_one(&root, binary, args, &checkout, now, mode == Mode::Gate) {
-            Ok(keys) => Some(keys),
-            Err(error) => {
-                cache.diagnostic(&error);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let results = Store {
+
+    let precheck_store = Store {
         root: &root,
-        key: keys
-            .as_ref()
-            .map_or_else(|| blake3::hash(b"unkeyed"), |(id, _)| id.key),
+        key: blake3::hash(b"unkeyed"),
         identity,
     };
     let child_start = Instant::now();
-    let verification_failed = mode == Mode::Gate
-        && require_gate_log(command, mode, results.failed_verification(&run_id))?;
-    let status = if verification_failed {
-        cache.action = "quarantined";
-        cache.quarantined = true;
-        cache.verification_error("a previous attempt in this run failed verification");
-        VERIFICATION_FAILED
-    } else if let Some((id, stage)) = &keys {
-        match cache.run(command, &results, id, stage) {
-            Err(error) if command.is_some() => {
-                cache.action = "unavailable";
-                cache.diagnostic(&error);
-                plain(command)?
+    // Check same-run verification failures before eligibility or key building so
+    // retries cannot bypass an earlier verification mismatch in the same run.
+    let precheck_failed = if mode.verifies_hits() {
+        match precheck_store.failed_verification(&run_id) {
+            Ok(failed) => Ok(failed),
+            Err(error) if mode.strict_log() => {
+                command.take();
+                return Err(error);
             }
-            result => result?,
+            Err(error) => {
+                cache.diagnostic(&error);
+                Err(error)
+            }
         }
     } else {
-        plain(command)?
+        Ok(false)
     };
+
+    let mut keys = None;
+    let status = match precheck_failed {
+        Ok(true) => {
+            cache.action = "quarantined";
+            cache.quarantined = true;
+            cache.verification_error("a previous attempt in this run failed verification");
+            VERIFICATION_FAILED
+        }
+        Err(_) => {
+            // Fail closed on quarantine read errors in active mode: run plain uncached.
+            cache.action = "unavailable";
+            plain(command)?
+        }
+        Ok(false) => {
+            let eligible = first_attempt()
+                && !env::var_os("LLVM_PROFILE_FILE").is_some_and(|value| !value.is_empty())
+                && binary.as_os_str().as_bytes().contains(&b'/');
+            if eligible {
+                match key::stage_one(&root, binary, args, &checkout, now, mode.writes_store()) {
+                    Ok(built) => keys = Some(built),
+                    Err(error) => cache.diagnostic(&error),
+                }
+            }
+            let results = Store {
+                root: &root,
+                key: keys
+                    .as_ref()
+                    .map_or_else(|| blake3::hash(b"unkeyed"), |(id, _)| id.key),
+                identity,
+            };
+            if let Some((id, stage)) = &keys {
+                match cache.run(command, &results, id, stage) {
+                    Err(error) if command.is_some() => {
+                        cache.action = "unavailable";
+                        cache.diagnostic(&error);
+                        plain(command)?
+                    }
+                    result => result?,
+                }
+            } else {
+                plain(command)?
+            }
+        }
+    };
+
     let record = RunRecord {
         file,
         now,
@@ -127,21 +177,26 @@ pub fn run(
         "mode": mode.name(), "action": cache.action, "verification": cache.verification,
         "quarantined": cache.quarantined, "keyed": keys.is_some(),
     });
-    let (digest, mtime) = keys.as_ref().map_or_else(
-        || (blake3::hash(b"unkeyed"), (0, 0)),
-        |(id, _)| (id.binary_digest, id.mtime),
+    let (key_hash, digest, mtime) = keys.as_ref().map_or_else(
+        || (blake3::hash(b"unkeyed"), blake3::hash(b"unkeyed"), (0, 0)),
+        |(id, _)| (id.key, id.binary_digest, id.mtime),
     );
-    record.write(
-        results.key,
+    let write_result = record.write(
+        key_hash,
         digest,
         mtime,
         status,
         child_start.duration_since(start),
         child_start.elapsed(),
-        1,
-        cache.observer,
-        Some(cache_event),
-    )?;
+        cache.observer.take(),
+        cache_event,
+    );
+    if let Err(error) = write_result {
+        if mode.strict_log() {
+            return Err(error);
+        }
+        cache.diagnostic(&error);
+    }
     Ok(status)
 }
 
@@ -151,7 +206,7 @@ fn require_gate_log<T>(
     value: io::Result<T>,
 ) -> io::Result<T> {
     value.inspect_err(|_| {
-        if mode == Mode::Gate {
+        if mode.strict_log() {
             command.take();
         }
     })
@@ -216,8 +271,8 @@ impl Run<'_> {
                 return plain(command);
             }
             Some(Entry::Pass(streams)) if stage.unchanged() && !store.quarantined()? => {
-                if self.mode == Mode::Gate && store.verify_hit(self.run_id)? {
-                    return self.verify(command, store, &streams);
+                if self.mode.verifies_hits() && store.verify_hit(self.run_id, self.mode)? {
+                    return self.verify(command, store, stage, &streams);
                 }
                 command.take();
                 emit(&streams)?;
@@ -228,7 +283,7 @@ impl Run<'_> {
         }
 
         self.action = "miss";
-        if self.mode == Mode::Replay {
+        if !self.mode.writes_store() {
             return plain(command);
         }
         let Some((capture, status)) = self.sandbox(command, store.root, id, stage)? else {
@@ -255,7 +310,7 @@ impl Run<'_> {
 
         self.action = "impure";
         let duration = self.sandbox_duration();
-        *command = Some(self.command());
+        let _seed_temp = self.prepare_plain_seed(command, store.root, stage.seed_home.as_ref())?;
         let actual = plain(command)?;
         if actual == 0
             && process::interrupted().is_none()
@@ -291,6 +346,7 @@ impl Run<'_> {
             self.args,
             stage.environment.clone(),
             &temp.0,
+            stage.seed_home.as_ref(),
             &capture,
         )?;
         let rules = Rules {
@@ -298,6 +354,10 @@ impl Run<'_> {
             temp: temp.0.clone(),
             binary: self.binary.to_owned(),
             libraries: id.libraries.clone(),
+            sysfs_files: stage.topology.sysfs_files.iter().cloned().collect(),
+            sysfs_dirs: stage.topology.sysfs_dirs.iter().cloned().collect(),
+            sysfs_lookups: stage.topology.sysfs_lookups.clone(),
+            absent_sysfs: stage.topology.absent_sysfs.clone(),
         };
         let start = Instant::now();
         let Some((status, evidence)) = process::run_sandbox(command, rules, &launch)? else {
@@ -336,12 +396,37 @@ impl Run<'_> {
         }
     }
 
+    fn prepare_plain_seed(
+        &self,
+        command: &mut Option<Command>,
+        root: &Path,
+        seed_home: Option<&key::SeedHome>,
+    ) -> io::Result<Option<sandbox::Temp>> {
+        let mut cmd = command.take().unwrap_or_else(|| self.command());
+        let temp = if let Some(seed) = seed_home {
+            let temp = sandbox::Temp::new(root)?;
+            let home = temp.0.join("home");
+            seed.materialize(&home)?;
+            cmd.env("HOME", &home);
+            for alias in &seed.aliases {
+                cmd.env(alias, &home);
+            }
+            Some(temp)
+        } else {
+            None
+        };
+        *command = Some(cmd);
+        Ok(temp)
+    }
+
     fn verify(
         &mut self,
         command: &mut Option<Command>,
         store: &Store<'_>,
+        stage: &key::StageOne,
         expected: &Streams,
     ) -> io::Result<i32> {
+        let _seed_temp = self.prepare_plain_seed(command, store.root, stage.seed_home.as_ref())?;
         let capture = Capture::new()?;
         capture.command(command.as_mut().unwrap())?;
         let status = plain(command)?;
@@ -354,7 +439,7 @@ impl Run<'_> {
             && capture
                 .output(OUTPUT_LIMIT)?
                 .is_some_and(|(stdout, stderr)| {
-                    same_stdout(&stdout, &expected.0) && stderr == expected.1
+                    same_stdout(&stdout, &expected.0) && same_stderr(&stderr, &expected.1)
                 });
         if matches {
             capture.emit()?;
@@ -363,15 +448,27 @@ impl Run<'_> {
             return Ok(0);
         }
 
+        // In active mode, if the uncached test genuinely passed (exit 0) and only
+        // its stdout/stderr varied (e.g. timing telemetry), quarantine it for 30 days
+        // so it is never replayed again without failing the developer's passing run.
+        // Any exit-status/signal mismatch, or any mismatch in gate mode, fails closed (125).
+        let fail_run = self.mode == Mode::Gate || status != 0;
         self.action = "quarantined";
-        self.verification = Some("mismatch");
+        self.verification = Some(if fail_run {
+            "mismatch"
+        } else {
+            "output_mismatch"
+        });
         self.quarantined = true;
-        match store.quarantine(self.run_id) {
-            Ok(()) => {
+        match store.quarantine(self.run_id, fail_run) {
+            Ok(()) if fail_run => {
                 self.verification_error("uncached exit status or output changed; test quarantined")
             }
+            Ok(()) => {}
             Err(error) => {
-                self.verification_error("uncached exit status or output changed");
+                if fail_run {
+                    self.verification_error("uncached exit status or output changed");
+                }
                 self.diagnostic(&error);
                 self.quarantined = false;
             }
@@ -379,7 +476,7 @@ impl Run<'_> {
         if let Err(error) = capture.emit() {
             self.diagnostic(&error);
         }
-        Ok(VERIFICATION_FAILED)
+        Ok(if fail_run { VERIFICATION_FAILED } else { 0 })
     }
 
     fn command(&self) -> Command {
@@ -390,7 +487,7 @@ impl Run<'_> {
 }
 
 fn plain(command: &mut Option<Command>) -> io::Result<i32> {
-    process::run(command, None).map(|(status, _)| process::interrupted().unwrap_or(status))
+    process::run_plain(command).map(|status| process::interrupted().unwrap_or(status))
 }
 
 fn emit((stdout, stderr): &Streams) -> io::Result<()> {
@@ -442,4 +539,48 @@ fn same_stdout(actual: &[u8], expected: &[u8]) -> bool {
         || without_libtest_time(actual)
             .zip(without_libtest_time(expected))
             .is_some_and(|(actual, expected)| actual == expected)
+}
+
+fn same_stderr(actual: &[u8], expected: &[u8]) -> bool {
+    // Rust's default panic hook prints the OS thread ID (`thread 'name' (12345) panicked at ...`)
+    // in `#[should_panic]` and `catch_unwind` tests. Normalize only that parenthesized TID.
+    fn normalize_panic_tids(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        for line in bytes.split_inclusive(|&b| b == b'\n') {
+            if let Some(rest) = line.strip_prefix(b"thread '")
+                && let Some(end_name) = rest.windows(3).position(|w| w == b"' (")
+            {
+                let tid_start = 8 + end_name + 3;
+                let digits = line[tid_start..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if digits > 0 && line[tid_start + digits..].starts_with(b") panicked at ") {
+                    out.extend_from_slice(&line[..tid_start]);
+                    out.extend_from_slice(b"tid");
+                    out.extend_from_slice(&line[tid_start + digits..]);
+                    continue;
+                }
+            }
+            out.extend_from_slice(line);
+        }
+        out
+    }
+    actual == expected || normalize_panic_tids(actual) == normalize_panic_tids(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_stderr_normalizes_rust_panic_thread_ids_only() {
+        let a = b"thread 'worker-0' (12345) panicked at src/lib.rs:10:5:\nboom\n";
+        let b = b"thread 'worker-0' (987654) panicked at src/lib.rs:10:5:\nboom\n";
+        let diff_msg = b"thread 'worker-0' (987654) panicked at src/lib.rs:10:5:\ndifferent\n";
+        let diff_name = b"thread 'worker-1' (987654) panicked at src/lib.rs:10:5:\nboom\n";
+        assert!(same_stderr(a, b));
+        assert!(!same_stderr(a, diff_msg));
+        assert!(!same_stderr(a, diff_name));
+    }
 }

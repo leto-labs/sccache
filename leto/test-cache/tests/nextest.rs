@@ -17,7 +17,7 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("leto-shadow-{}-{stamp}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("leto-cache-{}-{stamp}", std::process::id()));
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir(root.join(".config")).unwrap();
         for path in [
@@ -53,7 +53,9 @@ fn cargo(root: &Path) -> Command {
         .env_remove("TERM")
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
-        .env_remove("LETO_TEST_CACHE");
+        .env_remove("LETO_TEST_CACHE")
+        .env_remove("LETO_TEST_CACHE_SEED_HOME")
+        .env_remove("LETO_TEST_CACHE_HOME_ALIASES");
     command
 }
 
@@ -76,25 +78,14 @@ fn configure(command: &mut Command, root: &Path, test: &str) {
     command
         .current_dir(root)
         .env_remove("LETO_TEST_CACHE")
-        .env("LETO_TEST_CACHE_DIR", root.join("logs"))
-        .env("LETO_TEST_CACHE_OBSERVE", "1")
+        .env_remove("LETO_TEST_CACHE_SEED_HOME")
+        .env_remove("LETO_TEST_CACHE_HOME_ALIASES")
+        .env("LETO_TEST_CACHE_DIR", root.join("stage1"))
         .env("NEXTEST_BINARY_ID", "shadow-toy")
         .env("CARGO_MANIFEST_DIR", root)
         .env("NEXTEST_WORKSPACE_ROOT", root)
-        .env("NEXTEST_TEST_NAME", test);
-}
-
-fn records(root: &Path) -> Vec<Value> {
-    fs::read_dir(root.join("logs/runs"))
-        .unwrap()
-        .flat_map(|file| {
-            fs::read_to_string(file.unwrap().path())
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .collect::<Vec<_>>()
-        })
-        .collect()
+        .env("NEXTEST_TEST_NAME", test)
+        .env("NEXTEST_ATTEMPT", "1");
 }
 
 fn details(output: &Output) -> String {
@@ -105,129 +96,64 @@ fn details(output: &Output) -> String {
     )
 }
 
-#[test]
-fn direct_exec_and_shadow_preserve_output_exit_and_signals() {
-    let scratch = Scratch::create();
-    let root = &scratch.0;
-    let build = cargo(root)
-        .args(["test", "--no-run", "--offline"])
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{}", details(&build));
-    let binary = harness(root);
-    for test in ["tests::pure", "tests::explicit_exit", "tests::killed"] {
-        let args = ["--exact", test, "--nocapture", "--include-ignored"];
-        let plain = Command::new(&binary)
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap();
-        let mut shadow = Command::new(RUNNER);
-        configure(&mut shadow, root, test);
-        let observed = shadow.arg(&binary).args(args).output().unwrap();
-        assert_eq!(plain.status, observed.status, "{}", details(&observed));
-        assert_eq!(plain.stdout, observed.stdout);
-        assert_eq!(plain.stderr, observed.stderr);
-    }
-    let output_with_input = |mut command: Command| {
-        let mut child = command
-            .args([
-                "--exact",
-                "tests::stdin",
-                "--nocapture",
-                "--include-ignored",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"stdin marker")
-            .unwrap();
-        child.wait_with_output().unwrap()
-    };
-    let mut plain = Command::new(&binary);
-    plain.current_dir(root);
-    let mut shadow = Command::new(RUNNER);
-    configure(&mut shadow, root, "tests::stdin");
-    shadow.arg(&binary);
-    let plain = output_with_input(plain);
-    let shadow = output_with_input(shadow);
-    assert!(plain.status.success());
-    assert_eq!(plain.status, shadow.status);
-    assert_eq!(plain.stdout, shadow.stdout);
-    assert_eq!(plain.stderr, shadow.stderr);
-    assert_eq!(records(root).len(), 4);
-    let mut command = Command::new(RUNNER);
-    configure(&mut command, root, "tests::relay");
-    let mut child = command
-        .arg(&binary)
-        .args([
-            "--exact",
-            "tests::relay",
-            "--nocapture",
-            "--include-ignored",
-        ])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    while !line.contains("relay ready") {
-        line.clear();
-        assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
-    }
-    // SAFETY: this deliberately signals our runner child only.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
-    drop(stdout);
-
-    for (kind, args) in [
-        ("off", vec!["--exact", "tests::pure", "--nocapture"]),
-        ("list", vec!["--list", "--format", "terse", "--ignored"]),
-        ("no-nextest", vec!["--exact", "tests::pure", "--nocapture"]),
-        ("not-test", vec!["ordinary", "program"]),
-        ("bad-store", vec!["--exact", "tests::pure", "--nocapture"]),
-    ] {
-        let executable = if kind == "not-test" {
-            Path::new("/bin/echo")
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
         } else {
-            &binary
-        };
-        let plain = Command::new(executable)
-            .current_dir(root)
-            .args(&args)
-            .output()
-            .unwrap();
-        let mut command = Command::new(RUNNER);
-        configure(&mut command, root, "tests::pure");
-        match kind {
-            "off" => {
-                command.env("LETO_TEST_CACHE", "off");
-            }
-            "no-nextest" => {
-                command
-                    .env_remove("NEXTEST_BINARY_ID")
-                    .env_remove("NEXTEST_TEST_NAME");
-            }
-            "bad-store" => {
-                command
-                    .env("LETO_TEST_CACHE_DIR", root.join("fixture.txt"))
-                    .env("HOME", root);
-            }
-            _ => {}
+            found.push(path);
         }
-        let shadow = command.arg(executable).args(args).output().unwrap();
-        assert_eq!(plain.status, shadow.status);
-        assert_eq!(plain.stdout, shadow.stdout);
-        assert_eq!(plain.stderr, shadow.stderr);
     }
-    assert_eq!(records(root).len(), 5);
-    assert!(root.join(".cache/leto-test-results/v0/errors").is_dir());
+    found
+}
+
+fn stage_command(root: &Path, binary: &Path, test: &str, mode: &str, run: &str) -> Command {
+    let mut command = Command::new(RUNNER);
+    configure(&mut command, root, test);
+    command
+        .env("LETO_TEST_CACHE", mode)
+        .env("NEXTEST_RUN_ID", run)
+        .env_remove("TOY_UNKEYED")
+        .arg(binary)
+        .args(["--exact", test, "--nocapture"]);
+    if matches!(
+        test,
+        "tests::private_temp"
+            | "tests::explicit_exit"
+            | "tests::swallowed_denial"
+            | "tests::metadata_only"
+            | "tests::verification"
+            | "tests::verification_signal"
+            | "tests::prints_keyed_values"
+            | "tests::sysfs_topology"
+            | "tests::sysfs_volatile"
+            | "tests::dev_null_write"
+            | "tests::owned_memfd"
+            | "tests::seeded_home"
+    ) {
+        command.arg("--ignored");
+    }
+    command
+}
+
+fn stage_records(root: &Path) -> Vec<Value> {
+    files_under(&root.join("stage1/runs"))
+        .iter()
+        .flat_map(|file| {
+            fs::read_to_string(file)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn stage_entry(root: &Path, record: &Value) -> PathBuf {
+    let key = record["key"].as_str().unwrap();
+    root.join("stage1").join(&key[..2]).join(key)
 }
 
 fn reject_syscall(command: &mut Command, syscall: libc::c_long, option: Option<i32>) {
@@ -277,7 +203,7 @@ fn reject_syscall(command: &mut Command, syscall: libc::c_long, option: Option<i
 }
 
 #[test]
-fn unavailable_observer_runs_the_test_without_observation() {
+fn direct_exec_and_active_preserve_output_exit_and_signals() {
     let scratch = Scratch::create();
     let root = &scratch.0;
     let build = cargo(root)
@@ -286,208 +212,149 @@ fn unavailable_observer_runs_the_test_without_observation() {
         .unwrap();
     assert!(build.status.success(), "{}", details(&build));
     let binary = harness(root);
-    let args = ["--exact", "tests::pure", "--nocapture"];
-    let plain = Command::new(&binary)
-        .current_dir(root)
-        .args(args)
-        .output()
-        .unwrap();
-    for (syscall, option) in [
-        (libc::SYS_ptrace, None),
-        (libc::SYS_prctl, Some(libc::PR_SET_SECCOMP)),
-    ] {
-        let mut shadow = Command::new(RUNNER);
-        configure(&mut shadow, root, "tests::pure");
-        shadow.arg(&binary).args(args);
-        reject_syscall(&mut shadow, syscall, option);
-        let shadow = shadow.output().unwrap();
-        assert_eq!(plain.status, shadow.status);
-        assert_eq!(plain.stdout, shadow.stdout);
-        assert_eq!(plain.stderr, shadow.stderr);
-    }
-    let records = records(root);
-    assert_eq!(records.len(), 2);
-    assert!(
-        records
-            .iter()
-            .all(|record| record["observer"] == "unavailable")
-    );
-}
-
-#[test]
-fn nextest_classifies_tests_and_preserves_timeout_and_listing() {
-    let scratch = Scratch::create();
-    let root = &scratch.0;
-    let outside = Scratch::create();
-    let temp = outside.0.join("tmp");
-    let outside_file = outside.0.join("outside.txt");
-    fs::create_dir(&temp).unwrap();
-    fs::write(&outside_file, "outside\n").unwrap();
-    let version = cargo(root).args(["nextest", "--version"]).output().unwrap();
-    if !version.status.success() {
-        eprintln!("skipped nextest integration: cargo-nextest is unavailable");
-        return;
-    }
-    let run = |with_runner, args: &[&str]| {
-        let mut command = cargo(root);
-        if with_runner {
-            command
-                .env(RUNNER_ENV, RUNNER)
-                .env("LETO_TEST_CACHE_DIR", root.join("logs"))
-                .env("LETO_TEST_CACHE_OBSERVE", "1");
-        }
-        command.env("TMPDIR", &temp).args(args).output().unwrap()
-    };
-    let list = ["nextest", "list", "--message-format", "json", "--offline"];
-    let plain_list = run(false, &list);
-    let shadow_list = run(true, &list);
-    assert!(plain_list.status.success(), "{}", details(&plain_list));
-    assert_eq!(plain_list.stdout, shadow_list.stdout);
-    assert!(!root.join("logs").exists());
-
-    let args = [
-        "nextest",
-        "run",
-        "--profile",
-        "shadow",
-        "--no-fail-fast",
-        "--offline",
-        "--color",
-        "never",
-    ];
-    let plain = run(false, &args);
-    let shadow = run(true, &args);
-    let plain_text = details(&plain);
-    let shadow_text = details(&shadow);
-    assert_eq!(plain.status, shadow.status, "{plain_text}\n{shadow_text}");
-    assert!(!plain.status.success(), "{plain_text}");
-    for snippet in [
-        "TIMEOUT",
-        "tests::timeout",
-        "SIGTERM",
-        "tests::killed",
-        "8 passed",
-    ] {
-        assert!(
-            plain_text.contains(snippet) && shadow_text.contains(snippet),
-            "{snippet}\n{plain_text}\n{shadow_text}"
-        );
-    }
-    assert!(!shadow_text.contains("LEAK"), "{shadow_text}");
-
-    let records = records(root);
-    assert_eq!(
-        records.len(),
-        10,
-        "{shadow_text}\n{records:#?}\n{:?}",
-        fs::read_dir(root.join("logs/errors")).map(|entries| entries
-            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
-            .collect::<Vec<_>>())
-    );
-    for (test, class) in [
-        ("pure", "pure"),
-        ("ancestor_lookups", "pure"),
-        ("ancestor_listing", "other"),
-        ("outside_read", "other"),
-        ("files", "files"),
-        ("network", "network"),
-        ("exec", "exec"),
-        ("other", "other"),
-        ("killed", "pure"),
-        ("timeout", "exec"),
-    ] {
-        let record = records
-            .iter()
-            .find(|row| row["test"] == format!("tests::{test}"))
+    for test in ["tests::pure", "tests::explicit_exit", "tests::killed"] {
+        let args = ["--exact", test, "--nocapture", "--include-ignored"];
+        let plain = Command::new(&binary)
+            .current_dir(root)
+            .args(args)
+            .output()
             .unwrap();
-        assert_eq!(record["observer"]["class"], class, "{record}");
-        let contains_path = |field: &str, path: &Path| {
-            let canonical = path.canonicalize().unwrap();
-            assert!(
-                record["observer"][field]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|entry| entry.as_str() == canonical.to_str()),
-                "{field} missing {} in {record}",
-                canonical.display()
-            );
+        let mut active = Command::new(RUNNER);
+        configure(&mut active, root, test);
+        active.env("NEXTEST_RUN_ID", "direct-check");
+        let observed = active.arg(&binary).args(args).output().unwrap();
+        assert_eq!(plain.status, observed.status, "{}", details(&observed));
+        assert_eq!(plain.stdout, observed.stdout);
+        assert_eq!(plain.stderr, observed.stderr);
+    }
+
+    // Signal relay forwards SIGTERM to the running test cleanly.
+    let mut command = Command::new(RUNNER);
+    configure(&mut command, root, "tests::relay");
+    command.env("LETO_TEST_CACHE", "replay");
+    let mut child = command
+        .arg(&binary)
+        .args([
+            "--exact",
+            "tests::relay",
+            "--nocapture",
+            "--include-ignored",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("relay ready") {
+        line.clear();
+        assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+    }
+    // SAFETY: this deliberately signals our runner child only.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    drop(stdout);
+
+    // Stdin forwarding works when bypassed or on replay miss.
+    let output_with_input = |mut command: Command| {
+        let mut child = command
+            .args([
+                "--exact",
+                "tests::stdin",
+                "--nocapture",
+                "--include-ignored",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"stdin marker")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let mut plain = Command::new(&binary);
+    plain.current_dir(root);
+    let mut replay = Command::new(RUNNER);
+    configure(&mut replay, root, "tests::stdin");
+    replay.env("LETO_TEST_CACHE", "replay").arg(&binary);
+    let plain = output_with_input(plain);
+    let replay = output_with_input(replay);
+    assert!(plain.status.success());
+    assert_eq!(plain.status, replay.status);
+    assert_eq!(plain.stdout, replay.stdout);
+    assert_eq!(plain.stderr, replay.stderr);
+
+    // Bypass paths (off, unknown mode, list, no-nextest, non-test, bad-store active fallback).
+    for (kind, args) in [
+        ("off", vec!["--exact", "tests::pure", "--nocapture"]),
+        ("unknown", vec!["--exact", "tests::pure", "--nocapture"]),
+        ("list", vec!["--list", "--format", "terse", "--ignored"]),
+        ("no-nextest", vec!["--exact", "tests::pure", "--nocapture"]),
+        ("not-test", vec!["ordinary", "program"]),
+        ("bad-store", vec!["--exact", "tests::pure", "--nocapture"]),
+    ] {
+        let executable = if kind == "not-test" {
+            Path::new("/bin/echo")
+        } else {
+            &binary
         };
-        match test {
-            "ancestor_lookups" => {
-                for path in [Path::new("/"), root.parent().unwrap(), &outside.0] {
-                    contains_path("ancestor_lookups", path);
-                }
+        let plain = Command::new(executable)
+            .current_dir(root)
+            .args(&args)
+            .output()
+            .unwrap();
+        let mut command = Command::new(RUNNER);
+        configure(&mut command, root, "tests::pure");
+        match kind {
+            "off" => {
+                command.env("LETO_TEST_CACHE", "off");
             }
-            "ancestor_listing" => contains_path("other_reads", root.parent().unwrap()),
-            "outside_read" => contains_path("other_reads", &outside_file),
-            "files" => {
-                assert!(
-                    record["observer"]["checkout_reads"]
-                        .to_string()
-                        .contains("fixture.txt"),
-                    "{record}"
-                );
-                assert!(
-                    record["observer"]["absent_probes"]
-                        .to_string()
-                        .contains("absent.txt"),
-                    "{record}"
-                );
+            "unknown" => {
+                command.env("LETO_TEST_CACHE", "shadow");
             }
-            "exec" => {
-                assert!(
-                    record["observer"]["executables"]
-                        .to_string()
-                        .contains("/bin/cat"),
-                    "{record}"
-                );
-                assert!(
-                    record["observer"]["checkout_reads"]
-                        .to_string()
-                        .contains("fixture.txt"),
-                    "{record}"
-                );
+            "no-nextest" => {
+                command
+                    .env_remove("NEXTEST_BINARY_ID")
+                    .env_remove("NEXTEST_TEST_NAME");
             }
-            "network" => {
-                assert!(
-                    record["observer"]["sockets"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|entry| entry["family"] == 2 && entry["loopback"] == true),
-                    "{record}"
-                );
-            }
-            "other" => assert!(
-                record["observer"]["outside_writes"]
-                    .to_string()
-                    .contains("outside-tmp.txt"),
-                "{record}"
-            ),
-            "killed" | "timeout" => {
-                assert_eq!(record["outcome"]["signal"], libc::SIGTERM, "{record}")
+            "bad-store" => {
+                command
+                    .env("LETO_TEST_CACHE", "active")
+                    .env("LETO_TEST_CACHE_DIR", root.join("fixture.txt"))
+                    .env("HOME", root);
             }
             _ => {}
         }
-    }
-}
-
-fn files_under(dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(dir).into_iter().flatten() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(files_under(&path));
+        let observed = command.arg(executable).args(args).output().unwrap();
+        assert_eq!(
+            plain.status,
+            observed.status,
+            "{kind}: {}",
+            details(&observed)
+        );
+        assert_eq!(plain.stdout, observed.stdout, "{kind}");
+        if kind == "unknown" || kind == "bad-store" {
+            assert!(
+                String::from_utf8_lossy(&observed.stderr).contains("leto test cache:"),
+                "{kind}: {}",
+                details(&observed)
+            );
         } else {
-            found.push(path);
+            assert_eq!(plain.stderr, observed.stderr, "{kind}");
         }
     }
-    found
+
+    // Gate mode fails closed when its log store cannot be opened.
+    let mut bad_gate = stage_command(root, &binary, "tests::pure", "gate", "bad-store");
+    bad_gate.env("LETO_TEST_CACHE_DIR", root.join("fixture.txt"));
+    let out = bad_gate.output().unwrap();
+    assert_eq!(out.status.code(), Some(125), "{}", details(&out));
 }
 
-// AWS_* and ALCHEMY_* hold credentials on the hosts; keyed env values may only
-// reach the store as part of the key hash.
 #[test]
 fn keyed_env_values_never_reach_records_errors_or_reports() {
     let scratch = Scratch::create();
@@ -499,67 +366,22 @@ fn keyed_env_values_never_reach_records_errors_or_reports() {
     assert!(build.status.success(), "{}", details(&build));
     let binary = harness(root);
     let canaries = ["AKIAcanary7f3e9d2b", "alchemy-canary-51c0ffee"];
-    let run = |test: &str, secret: &str, observe: &str| {
-        let mut shadow = Command::new(RUNNER);
-        configure(&mut shadow, root, test);
-        shadow
-            .env("LETO_TEST_CACHE_OBSERVE", observe)
+    let secret_test = "tests::prints_keyed_values";
+    let run = |mode, secret: &str, id| {
+        stage_command(root, &binary, secret_test, mode, id)
             .env("LETO_TEST_CACHE_ENV", "AWS_*,ALCHEMY_*")
             .env("AWS_SECRET_ACCESS_KEY", secret)
             .env("ALCHEMY_API_KEY", canaries[1])
-            .arg(&binary)
-            .args(["--exact", test, "--nocapture"])
             .output()
             .unwrap()
     };
-    for test in ["tests::pure", "tests::files", "tests::exec"] {
-        run(test, canaries[0], "1");
-    }
-    run("tests::pure", "AKIAsecond-value-0000", "1");
-    // An invalid setting takes the error path, which logs the error text.
-    run("tests::pure", canaries[0], "not-a-number");
-
-    let records = records(root);
-    let pure: Vec<_> = records
-        .iter()
-        .filter(|record| record["test"] == "tests::pure")
-        .collect();
-    assert_eq!(pure.len(), 2, "{records:?}");
-    assert_ne!(
-        pure[0]["key"], pure[1]["key"],
-        "keyed values must change the key"
-    );
-    assert!(
-        root.join("logs/errors").is_dir(),
-        "the error path was not exercised"
-    );
-
-    let report = Command::new("python3")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("report.py"))
-        .arg("--store")
-        .arg(root.join("logs"))
-        .arg("--output")
-        .arg(root.join("report"))
-        .output()
-        .unwrap();
-    assert!(report.status.success(), "{}", details(&report));
-
-    let secret_test = "tests::prints_keyed_values";
-    let gate = |mode| {
-        stage_command(root, &binary, secret_test, mode, "secrets")
-            .env("LETO_TEST_CACHE_ENV", "AWS_*,ALCHEMY_*")
-            .env("AWS_SECRET_ACCESS_KEY", canaries[0])
-            .env("ALCHEMY_API_KEY", canaries[1])
-            .output()
-            .unwrap()
-    };
-    let stored = gate("gate");
+    let stored = run("active", canaries[0], "secrets-1");
     assert!(stored.status.success(), "{}", details(&stored));
     assert_eq!(
         stage_records(root).last().unwrap()["cache"]["action"],
         "stored"
     );
-    let replay = gate("replay");
+    let replay = run("replay", canaries[0], "secrets-2");
     assert!(replay.status.success(), "{}", details(&replay));
     assert_eq!(
         stage_records(root).last().unwrap()["cache"]["action"],
@@ -568,10 +390,24 @@ fn keyed_env_values_never_reach_records_errors_or_reports() {
     assert_eq!(replay.stdout, stored.stdout);
     assert_eq!(replay.stderr, stored.stderr);
 
+    let second = run("gate", "AKIAsecond-value-0000", "secrets-3");
+    assert!(second.status.success(), "{}", details(&second));
+    let rows = stage_records(root);
+    assert_ne!(rows[0]["key"], rows.last().unwrap()["key"]);
+
+    let report = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("report.py"))
+        .arg("--store")
+        .arg(root.join("stage1"))
+        .arg("--output")
+        .arg(root.join("report"))
+        .output()
+        .unwrap();
+    assert!(report.status.success(), "{}", details(&report));
+
     let mut checked = 0;
-    for path in files_under(&root.join("logs"))
+    for path in files_under(&root.join("report"))
         .into_iter()
-        .chain(files_under(&root.join("report")))
         .chain(files_under(&root.join("stage1")))
     {
         let content = fs::read(&path).unwrap();
@@ -592,50 +428,6 @@ fn keyed_env_values_never_reach_records_errors_or_reports() {
     );
 }
 
-fn stage_command(root: &Path, binary: &Path, test: &str, mode: &str, run: &str) -> Command {
-    let mut command = Command::new(RUNNER);
-    configure(&mut command, root, test);
-    command
-        .env("LETO_TEST_CACHE_DIR", root.join("stage1"))
-        .env("LETO_TEST_CACHE", mode)
-        .env("NEXTEST_ATTEMPT", "1")
-        .env("NEXTEST_RUN_ID", run)
-        .env_remove("TOY_UNKEYED")
-        .arg(binary)
-        .args(["--exact", test, "--nocapture"]);
-    if matches!(
-        test,
-        "tests::private_temp"
-            | "tests::explicit_exit"
-            | "tests::swallowed_denial"
-            | "tests::metadata_only"
-            | "tests::verification"
-            | "tests::verification_signal"
-            | "tests::prints_keyed_values"
-    ) {
-        command.arg("--ignored");
-    }
-    command
-}
-
-fn stage_records(root: &Path) -> Vec<Value> {
-    files_under(&root.join("stage1/runs"))
-        .iter()
-        .flat_map(|file| {
-            fs::read_to_string(file)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-fn stage_entry(root: &Path, record: &Value) -> PathBuf {
-    let key = record["key"].as_str().unwrap();
-    root.join("stage1").join(&key[..2]).join(key)
-}
-
 #[test]
 fn stage_one_stores_replays_expires_and_quarantines() {
     let scratch = Scratch::create();
@@ -653,49 +445,59 @@ fn stage_one_stores_replays_expires_and_quarantines() {
     };
     let pure = "tests::pure";
 
+    // Replay on a cold store creates no digests, closures, entries, or quarantine files.
     let miss = run(pure, "replay", "empty");
     assert!(miss.status.success(), "{}", details(&miss));
     let last = || stage_records(root).pop().unwrap();
     assert_eq!(last()["cache"]["action"], "miss");
     assert!(!root.join("stage1/closures").exists());
+    assert!(!root.join("stage1/digests").exists());
+    assert!(!root.join("stage1/quarantine").exists());
     assert!(!stage_entry(root, &last()).exists());
 
-    let stored = run(pure, "gate", "fill");
+    // Active mode stores pure passes and replays them immediately without MIN_VERIFIED=20.
+    let stored = run(pure, "active", "fill");
     assert!(stored.status.success(), "{}", details(&stored));
+    assert_eq!(last()["cache"]["mode"], "active");
     assert_eq!(last()["cache"]["action"], "stored", "{}", last());
     let path = stage_entry(root, &last());
     let saved = fs::read(&path).unwrap();
     assert_eq!(last()["observer"]["denied"], false);
+
     let replay = run(pure, "replay", "read");
     assert!(replay.status.success(), "{}", details(&replay));
     assert_eq!(replay.stdout, stored.stdout);
     assert_eq!(replay.stderr, stored.stderr);
     assert_eq!(last()["cache"]["action"], "replayed");
     assert_eq!(fs::read(&path).unwrap(), saved);
+
+    // Gate mode verifies the first hits and confirms parity.
     let verified = run(pure, "gate", "verify");
     assert!(verified.status.success(), "{}", details(&verified));
     assert_eq!(last()["cache"]["verification"], "matched");
 
+    // Expired entries are ignored.
     fs::File::open(&path)
         .unwrap()
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400))
         .unwrap();
     assert!(run(pure, "replay", "expired").status.success());
     assert_eq!(last()["cache"]["action"], "miss");
-    assert_eq!(fs::read(path).unwrap(), saved);
+    assert_eq!(fs::read(&path).unwrap(), saved);
 
+    // Impure classes (files, network, exec, swallowed denial, writes, metadata-only) stay impure.
     for test in [
         "tests::files",
         "tests::network",
         "tests::exec",
         "tests::swallowed_denial",
         "tests::other",
+        "tests::sysfs_volatile",
     ] {
-        let impure = run(test, "gate", "fill");
+        let impure = run(test, "active", "fill");
         assert!(impure.status.success(), "{}", details(&impure));
         let row = last();
-        assert_eq!(row["cache"]["action"], "impure", "{row}");
-        assert_eq!(row["observer"]["denied"], true, "{row}");
+        assert_eq!(row["cache"]["action"], "impure", "{test}: {row}");
         let marker = fs::read_to_string(stage_entry(root, &row)).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&marker).unwrap()["status"],
@@ -712,14 +514,16 @@ fn stage_one_stores_replays_expires_and_quarantines() {
     assert_eq!(last()["observer"]["denied"], false);
     assert!(stage_entry(root, &last()).exists());
 
-    let temp = stage_command(root, &binary, "tests::private_temp", "gate", "fill")
+    // Private temp + env isolation.
+    let temp = stage_command(root, &binary, "tests::private_temp", "active", "fill")
         .env("TOY_UNKEYED", "never inherited")
         .output()
         .unwrap();
     assert!(temp.status.success(), "{}", details(&temp));
     assert_eq!(last()["cache"]["action"], "stored", "{}", last());
 
-    let failure = run("tests::explicit_exit", "gate", "fill");
+    // Failing tests are never cached.
+    let failure = run("tests::explicit_exit", "active", "fill");
     assert_eq!(failure.status.code(), Some(37), "{}", details(&failure));
     assert!(
         failure
@@ -729,6 +533,7 @@ fn stage_one_stores_replays_expires_and_quarantines() {
     );
     assert!(!stage_entry(root, &last()).exists());
 
+    // Verification mismatch atomically quarantines and fails same-run retries in both gate and active.
     let test = "tests::verification";
     assert!(run(test, "gate", "fill").status.success());
     assert_eq!(last()["cache"]["action"], "stored", "{}", last());
@@ -742,14 +547,25 @@ fn stage_one_stores_replays_expires_and_quarantines() {
     assert_eq!(last()["cache"]["verification"], "mismatch");
     assert_eq!(last()["cache"]["quarantined"], true);
     assert!(!path.exists());
-    assert_eq!(files_under(&root.join("stage1/quarantine")).len(), 1);
+    let quarantined_entries: Vec<_> = files_under(&root.join("stage1/quarantine"))
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n != ".lock"))
+        .collect();
+    assert_eq!(quarantined_entries.len(), 1);
 
-    let retry = stage_command(root, &binary, test, "gate", "mismatch")
-        .env("NEXTEST_ATTEMPT", "2")
-        .output()
-        .unwrap();
-    assert_eq!(retry.status.code(), Some(125), "{}", details(&retry));
-    for mode in ["replay", "gate"] {
+    for mode in ["gate", "active"] {
+        let retry = stage_command(root, &binary, test, mode, "mismatch")
+            .env("NEXTEST_ATTEMPT", "2")
+            .output()
+            .unwrap();
+        assert_eq!(
+            retry.status.code(),
+            Some(125),
+            "{mode}: {}",
+            details(&retry)
+        );
+    }
+    for mode in ["replay", "gate", "active"] {
         assert!(run(test, mode, "different-run").status.success());
         assert_eq!(last()["cache"]["action"], "quarantined");
         assert!(!path.exists());
@@ -768,7 +584,158 @@ fn stage_one_stores_replays_expires_and_quarantines() {
 }
 
 #[test]
-fn nextest_gate_and_replay_use_the_real_target_runner() {
+fn pure_sysfs_topology_dev_null_memfd_and_seeded_home_cache_and_replay() {
+    let scratch = Scratch::create();
+    let root = &scratch.0;
+    let build = cargo(root)
+        .args(["test", "--no-run", "--offline"])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", details(&build));
+    let binary = harness(root);
+    let last = || stage_records(root).pop().unwrap();
+
+    for test in [
+        "tests::sysfs_topology",
+        "tests::dev_null_write",
+        "tests::owned_memfd",
+    ] {
+        let stored = stage_command(root, &binary, test, "active", "store")
+            .output()
+            .unwrap();
+        assert!(stored.status.success(), "{test}: {}", details(&stored));
+        assert_eq!(last()["cache"]["action"], "stored", "{test}: {}", last());
+
+        let replayed = stage_command(root, &binary, test, "replay", "hit")
+            .output()
+            .unwrap();
+        assert!(replayed.status.success(), "{test}: {}", details(&replayed));
+        assert_eq!(last()["cache"]["action"], "replayed", "{test}: {}", last());
+        assert_eq!(replayed.stdout, stored.stdout);
+        assert_eq!(replayed.stderr, stored.stderr);
+
+        let verified = stage_command(root, &binary, test, "gate", "verify")
+            .output()
+            .unwrap();
+        assert!(verified.status.success(), "{test}: {}", details(&verified));
+        assert_eq!(
+            last()["cache"]["verification"],
+            "matched",
+            "{test}: {}",
+            last()
+        );
+    }
+
+    // Seeded HOME + alias: two distinct ephemeral directories with identical seed contents
+    // share the same key, store as pure, replay, and invalidate on seed change.
+    let home_a = root.join("ephemeral-home-a");
+    let home_b = root.join("ephemeral-home-b");
+    for home in [&home_a, &home_b] {
+        fs::create_dir_all(home.join("data")).unwrap();
+        fs::write(home.join("data/cfg.json"), "{\"v\":1}").unwrap();
+    }
+    let run_seeded = |home: &Path, mode: &str, id: &str| {
+        stage_command(root, &binary, "tests::seeded_home", mode, id)
+            .env("HOME", home)
+            .env("MARKETS_FIXTURE_HOME", home)
+            .env("LETO_TEST_CACHE_SEED_HOME", home)
+            .env("LETO_TEST_CACHE_HOME_ALIASES", "MARKETS_FIXTURE_HOME")
+            .output()
+            .unwrap()
+    };
+    let stored = run_seeded(&home_a, "active", "seed-1");
+    assert!(stored.status.success(), "{}", details(&stored));
+    assert_eq!(last()["cache"]["action"], "stored", "{}", last());
+    let key_a = last()["key"].as_str().unwrap().to_owned();
+
+    let replayed = run_seeded(&home_b, "replay", "seed-2");
+    assert!(replayed.status.success(), "{}", details(&replayed));
+    assert_eq!(last()["cache"]["action"], "replayed", "{}", last());
+    assert_eq!(last()["key"].as_str().unwrap(), key_a);
+    assert_eq!(replayed.stdout, stored.stdout);
+
+    // Gate verification runs plain with a materialized copy (never mutating home_b) and matches bit-for-bit.
+    let verified = run_seeded(&home_b, "gate", "seed-verify");
+    assert!(verified.status.success(), "{}", details(&verified));
+    assert_eq!(last()["cache"]["verification"], "matched", "{}", last());
+    assert!(
+        !home_b.join("data/output.txt").exists(),
+        "verification must not mutate SEED_HOME"
+    );
+
+    // Changing seed content invalidates the key.
+    fs::write(home_b.join("data/cfg.json"), "{\"v\":2}").unwrap();
+    let changed = run_seeded(&home_b, "active", "seed-3");
+    assert!(changed.status.success(), "{}", details(&changed));
+    assert_eq!(last()["cache"]["action"], "stored", "{}", last());
+    assert_ne!(last()["key"].as_str().unwrap(), key_a);
+
+    // Mismatched HOME/alias vs LETO_TEST_CACHE_SEED_HOME fails closed (bypassed).
+    let mismatch_env = stage_command(root, &binary, "tests::pure", "active", "seed-bad")
+        .env("HOME", &home_a)
+        .env("MARKETS_FIXTURE_HOME", &home_b)
+        .env("LETO_TEST_CACHE_SEED_HOME", &home_a)
+        .env("LETO_TEST_CACHE_HOME_ALIASES", "MARKETS_FIXTURE_HOME")
+        .output()
+        .unwrap();
+    assert!(mismatch_env.status.success(), "{}", details(&mismatch_env));
+    assert!(details(&mismatch_env).contains("LETO_TEST_CACHE_HOME_ALIASES"));
+    assert_eq!(last()["cache"]["action"], "bypassed", "{}", last());
+}
+
+#[test]
+fn cpu_affinity_changes_cache_key() {
+    let scratch = Scratch::create();
+    let root = &scratch.0;
+    let build = cargo(root)
+        .args(["test", "--no-run", "--offline"])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", details(&build));
+    let binary = harness(root);
+
+    let pinned = |cpu: usize, run_id: &str| {
+        let mut cmd = stage_command(root, &binary, "tests::pure", "active", run_id);
+        // SAFETY: sets CPU affinity for this child process only before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut set);
+                libc::CPU_SET(cpu, &mut set);
+                if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.output().unwrap()
+    };
+    let out0 = pinned(0, "aff-0");
+    if !out0.status.success() {
+        eprintln!("SKIP: sched_setaffinity(cpu 0) unavailable");
+        return;
+    }
+    let key0 = stage_records(root).pop().unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let out1 = pinned(1, "aff-1");
+    if !out1.status.success() {
+        eprintln!("SKIP: sched_setaffinity(cpu 1) unavailable");
+        return;
+    }
+    let key1 = stage_records(root).pop().unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        key0, key1,
+        "distinct CPU affinity masks must yield distinct keys"
+    );
+}
+
+#[test]
+fn nextest_active_gate_and_replay_use_the_real_target_runner() {
     let scratch = Scratch::create();
     let root = &scratch.0;
     let available = cargo(root).args(["nextest", "--version"]).output().unwrap();
@@ -776,8 +743,18 @@ fn nextest_gate_and_replay_use_the_real_target_runner() {
         eprintln!("SKIP: cargo-nextest is unavailable");
         return;
     }
+    let list = cargo(root)
+        .env(RUNNER_ENV, RUNNER)
+        .env("LETO_TEST_CACHE", "active")
+        .env("LETO_TEST_CACHE_DIR", root.join("stage1"))
+        .args(["nextest", "list", "--message-format", "json", "--offline"])
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{}", details(&list));
+    assert!(!root.join("stage1").exists());
+
     for (mode, action) in [
-        ("gate", "stored"),
+        ("active", "stored"),
         ("replay", "replayed"),
         ("gate", "verified"),
     ] {
@@ -808,7 +785,7 @@ fn nextest_gate_and_replay_use_the_real_target_runner() {
 }
 
 #[test]
-fn gate_refuses_to_store_without_landlock_and_replay_still_works() {
+fn unavailable_sandbox_or_ld_preload_refuses_to_store_and_replay_still_works() {
     let scratch = Scratch::create();
     let root = &scratch.0;
     let build = cargo(root)
@@ -818,16 +795,22 @@ fn gate_refuses_to_store_without_landlock_and_replay_still_works() {
     assert!(build.status.success(), "{}", details(&build));
     let binary = harness(root);
     let test = "tests::pure";
-    let mut gate = stage_command(root, &binary, test, "gate", "no-landlock");
-    reject_syscall(&mut gate, libc::SYS_landlock_create_ruleset, None);
-    let unavailable = gate.output().unwrap();
-    assert!(unavailable.status.success(), "{}", details(&unavailable));
-    assert!(details(&unavailable).contains("Landlock unavailable"));
-    let row = stage_records(root).pop().unwrap();
-    assert_eq!(row["cache"]["action"], "unavailable");
-    assert!(!stage_entry(root, &row).exists());
 
-    let saved = stage_command(root, &binary, test, "gate", "landlock")
+    for (syscall, option) in [
+        (libc::SYS_landlock_create_ruleset, None),
+        (libc::SYS_ptrace, None),
+        (libc::SYS_prctl, Some(libc::PR_SET_SECCOMP)),
+    ] {
+        let mut cmd = stage_command(root, &binary, test, "active", "unavail");
+        reject_syscall(&mut cmd, syscall, option);
+        let unavailable = cmd.output().unwrap();
+        assert!(unavailable.status.success(), "{}", details(&unavailable));
+        let row = stage_records(root).pop().unwrap();
+        assert_eq!(row["cache"]["action"], "unavailable", "{row}");
+        assert!(!stage_entry(root, &row).exists());
+    }
+
+    let saved = stage_command(root, &binary, test, "active", "landlock")
         .output()
         .unwrap();
     assert!(saved.status.success(), "{}", details(&saved));
@@ -844,104 +827,24 @@ fn gate_refuses_to_store_without_landlock_and_replay_still_works() {
     );
     assert_eq!(replayed.stdout, saved.stdout);
     assert_eq!(replayed.stderr, saved.stderr);
-}
 
-#[test]
-fn shadow_hashes_ld_preload_by_content_digest_and_allows_preload_reads() {
-    let scratch = Scratch::create();
-    let root = &scratch.0;
-    let build = cargo(root)
-        .args(["test", "--no-run", "--offline"])
+    // LD_PRELOAD is rejected cleanly in active/gate modes and runs the test uncached.
+    let shim_src = root.join("shim.c");
+    let shim_so = root.join("shim.so");
+    fs::write(&shim_src, "int leto_dummy(void) { return 0; }\n").unwrap();
+    let cc = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&shim_so)
+        .arg(&shim_src)
         .output()
         .unwrap();
-    assert!(build.status.success(), "{}", details(&build));
-    let binary = harness(root);
-    let test = "tests::pure";
-
-    let compile_shim = |dir: &Path, body: &str| -> PathBuf {
-        fs::create_dir_all(dir).unwrap();
-        let src = dir.join("shim.c");
-        let so = dir.join("shim.so");
-        fs::write(&src, body).unwrap();
-        let out = Command::new("cc")
-            .args(["-shared", "-fPIC", "-o"])
-            .arg(&so)
-            .arg(&src)
-            .arg("-ldl")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", details(&out));
-        so
-    };
-
-    // Place the preload objects outside both the checkout (`root`) and `TMPDIR`
-    // so the test proves the observer allows preloaded objects via `libraries`.
-    let preload_root = Scratch::create();
-    let test_tmp = root.join("test-tmp");
-    fs::create_dir_all(&test_tmp).unwrap();
-    let dir_a = preload_root.0.join("preload-a");
-    let dir_b = preload_root.0.join("preload-b");
-    let dir_c = preload_root.0.join("preload-c");
-    let so_a = compile_shim(&dir_a, "int leto_shim_v(void) { return 1; }\n");
-    let so_b = compile_shim(&dir_b, "int leto_shim_v(void) { return 1; }\n");
-    let so_c = compile_shim(
-        &dir_c,
-        "#include <unistd.h>\nint leto_shim_v(void) { return (int)getpid(); }\n",
-    );
-    assert_eq!(fs::read(&so_a).unwrap(), fs::read(&so_b).unwrap());
-    assert_ne!(fs::read(&so_a).unwrap(), fs::read(&so_c).unwrap());
-
-    let run_shadow = |preload: Option<&Path>| {
-        let mut cmd = Command::new(RUNNER);
-        configure(&mut cmd, root, test);
-        cmd.env_remove("TERM")
-            .env_remove("LD_PRELOAD")
-            .env("TMPDIR", &test_tmp);
-        if let Some(so) = preload {
-            cmd.env("LD_PRELOAD", so);
-        }
-        cmd.arg(&binary)
-            .args(["--exact", test, "--nocapture", "--include-ignored"]);
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{}", details(&out));
-    };
-
-    run_shadow(None);
-    run_shadow(Some(&so_a));
-    run_shadow(Some(&so_b));
-    run_shadow(Some(&so_c));
-
-    let rows = records(root);
-    let errs = fs::read_dir(root.join("logs/errors"))
-        .ok()
-        .map(|d| {
-            d.map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    assert_eq!(rows.len(), 4, "errors: {errs:?}");
-    let (plain, first, second, modified) = (&rows[0], &rows[1], &rows[2], &rows[3]);
-    // Same shim content in different temp dirs produces the exact same key,
-    // differs from no preload and modified content, and stays pure.
-    assert_ne!(plain["key"], first["key"]);
-    assert_eq!(first["key"], second["key"]);
-    assert_ne!(first["key"], modified["key"]);
-    for row in [first, second, modified] {
-        assert_eq!(row["observer"]["class"], "pure", "{row}");
-        assert!(row["observer"]["reason"].is_null(), "{row}");
-        assert_eq!(
-            row["observer"]["other_reads"],
-            serde_json::json!([]),
-            "{row}"
-        );
-    }
-
-    // Stage-one cache modes still reject LD_PRELOAD cleanly and run the test.
-    let mut gate = stage_command(root, &binary, test, "gate", "with-preload");
-    gate.env("LD_PRELOAD", &so_a);
-    let out = gate.output().unwrap();
-    assert!(out.status.success(), "{}", details(&out));
-    assert!(details(&out).contains("LD_PRELOAD"));
+    assert!(cc.status.success(), "{}", details(&cc));
+    let preload = stage_command(root, &binary, test, "active", "with-preload")
+        .env("LD_PRELOAD", &shim_so)
+        .output()
+        .unwrap();
+    assert!(preload.status.success(), "{}", details(&preload));
+    assert!(details(&preload).contains("LD_PRELOAD"));
     assert_eq!(
         stage_records(root).pop().unwrap()["cache"]["action"],
         "bypassed"
