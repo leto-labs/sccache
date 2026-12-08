@@ -94,13 +94,26 @@ for upstream.
 - Start as many parallel subagents as there are independent tasks. Limit only
   concurrent benchmarks and measurements, and run those under
   `leto/bounded.sh`. Builds need no limit; the jobserver coordinates them.
-- Models, all at high effort:
-  - Gemini 4 Neon (`antigravity`, `gemini-4-neon`): the main thread and hard
-    problems.
-  - Claude Opus 5.5: the main thread when Neon is unavailable, and a second
-    opinion on hard problems. Do not run extra lanes just for it.
-  - GPT-6.2-Sol: straightforward implementation.
-  - Claude Fable 5.2: deep architectural questions, and niche cases that the
-    other models miss.
-- Providers: Codex through `codex_auto`, Claude through `claude_auto`, and
-  Gemini through the single `antigravity` instance.
+- Models and effort tiers follow `standards/models-and-tiers.md`
+  (`~/.local/share/leto-standards/models-and-tiers.md`), using the 5 approved
+  models across `antigravity`, `claude_auto` (`fastMode=false`), and
+  `codex_auto`:
+  - Gemini 4 Neon (`antigravity`, `gemini-4-neon`): reserved for human-read
+    `main` / `meta` threads (`high`, or `medium` below 35% runway; ban
+    `xhigh`). Do not route hard coding or unread mechanical lanes to Neon.
+  - Claude Opus 5.5 (`claude_auto`, `claude-opus-5-5`): `medium` for
+    mechanical orchestration, bounded spillover, and `main` fallback; `xhigh`
+    for hard architecture/concurrency and Always-tier cross-family reviews.
+    Skip the `high` valley and ban `max`; swap to `gpt-6.2-astra`
+    (`high`–`xhigh`) when Claude is quota-constrained.
+  - GPT-6.2-Sol (`codex_auto`, `gpt-6.2-sol`): `low`–`medium` for mechanical,
+    docs, and ops lanes; `medium`–`high` for bounded implementation; `max`
+    for surgical hot-path kernels. Honor `t3-fleet plan`'s `service_tier`:
+    use `standard` when `f_inf < 0.75` (build/tool/IO-bound lanes), skip
+    `priority`, and use `ultrafast` only on inference-bound (`f_inf >= 0.75`)
+    lanes.
+  - Claude Fable 5.2 (`claude_auto`, `claude-fable-5-2`): wide multi-file
+    architecture and deep audits (`high`–`xhigh`; ban `max`).
+  - GPT-6.2-Astra (`codex_auto`, `gpt-6.2-astra`): read-only critic/oracle
+    and Always-tier cross-family review (`high`–`xhigh`, `<272K` input; ban
+    `max`).
