@@ -27,7 +27,7 @@ pub type Streams = (Vec<u8>, Vec<u8>);
 
 pub enum Entry {
     Pass(Streams),
-    Impure,
+    Impure(Option<String>),
 }
 
 pub struct Store<'a> {
@@ -43,6 +43,29 @@ pub fn test_identity(project: &OsStr, binary: &OsStr, test: &OsStr) -> blake3::H
         hash.update(part.as_bytes());
     }
     hash.finalize()
+}
+
+fn sanitize_impure_reason(reason: &str) -> Option<String> {
+    matches!(
+        reason,
+        "files"
+            | "exec"
+            | "network"
+            | "other"
+            | "sandbox access denied"
+            | "sandbox syscall denied"
+            | "sandbox write outside TMPDIR"
+            | "sandboxed test did not start"
+            | "sandboxed test failed"
+            | "descendants still running after test exit"
+            | "write outside TMPDIR"
+            | "read outside checkout and allowed system paths"
+            | "could not resolve directory listing"
+            | "could not read a syscall argument"
+            | "could not read a syscall result"
+            | "unresolved file activity"
+    )
+    .then(|| reason.to_owned())
 }
 
 fn recent(time: SystemTime, limit: Duration) -> bool {
@@ -204,7 +227,9 @@ impl Store<'_> {
             return None;
         }
         match metadata["status"].as_str()? {
-            "impure" if payload.is_empty() => Some(Entry::Impure),
+            "impure" if payload.is_empty() => Some(Entry::Impure(
+                metadata["reason"].as_str().and_then(sanitize_impure_reason),
+            )),
             "pass" if payload.len() >= 24 => {
                 let (nonce, encrypted) = payload.split_at(24);
                 let plain = XChaCha20Poly1305::new(output_key.into())
@@ -233,11 +258,11 @@ impl Store<'_> {
         binary: blake3::Hash,
         duration: Duration,
     ) -> io::Result<bool> {
-        let status = match entry {
-            Entry::Pass(_) => "pass",
-            Entry::Impure => "impure",
+        let (status, impure_reason) = match entry {
+            Entry::Pass(_) => ("pass", None),
+            Entry::Impure(reason) => ("impure", reason.as_deref()),
         };
-        let mut bytes = serde_json::to_vec(&json!({
+        let mut header = json!({
             "version": 2, "mode": "stage1", "status": status,
             "key": self.key.to_hex().as_str(),
             "identity": self.identity.to_hex().as_str(),
@@ -245,7 +270,11 @@ impl Store<'_> {
             "host": fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim_end(),
             "duration_ns": duration.as_nanos() as u64,
             "stored_ns": crate::store::clock().as_nanos() as u64,
-        }))?;
+        });
+        if let Some(reason) = impure_reason {
+            header["reason"] = json!(crate::store::clipped(reason, 256));
+        }
+        let mut bytes = serde_json::to_vec(&header)?;
         bytes.push(b'\n');
         if let Entry::Pass((stdout, stderr)) = entry {
             if stdout.len() + stderr.len() > OUTPUT_LIMIT {
@@ -278,11 +307,12 @@ impl Store<'_> {
         if self.quarantined()? {
             return Ok(false);
         }
-        // A concurrent clean run must not overwrite evidence of impurity.
-        if matches!(entry, Entry::Pass(_))
-            && matches!(self.lookup(output_key)?, Some(Entry::Impure))
-        {
-            return Ok(false);
+        // A concurrent clean run must not overwrite evidence of impurity, and a
+        // concurrent impure save preserves the first recorded reason (upgrading None).
+        match (entry, self.lookup(output_key)?) {
+            (Entry::Pass(_), Some(Entry::Impure(_))) => return Ok(false),
+            (Entry::Impure(_), Some(Entry::Impure(Some(_)))) => return Ok(false),
+            _ => {}
         }
         make_space(&path, bytes.len() as u64, SHARD_LIMIT)?;
         crate::store::replace(&path, &bytes)?;
@@ -439,6 +469,66 @@ mod tests {
         assert!(store.failed_verification(run_a)?);
         assert!(store.failed_verification(run_b)?);
         assert!(!store.failed_verification(run_c)?);
+        Ok(())
+    }
+
+    #[test]
+    fn impure_marker_decodes_legacy_validates_reason_and_preserves_first() -> io::Result<()> {
+        let temp = crate::sandbox::Temp::new(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let store = Store {
+            root: &temp.0,
+            key: blake3::hash(b"impure-key"),
+            identity: blake3::hash(b"impure-id"),
+        };
+        let key = [0u8; 32];
+        let bin = blake3::hash(b"bin");
+
+        // Legacy v2 marker without a reason decodes as Impure(None).
+        let legacy = json!({
+            "version": 2, "mode": "stage1", "status": "impure",
+            "key": store.key.to_hex().as_str(),
+            "identity": store.identity.to_hex().as_str(),
+            "stored_ns": crate::store::clock().as_nanos() as u64,
+        })
+        .to_string()
+            + "\n";
+        crate::store::replace(&store.path(), legacy.as_bytes())?;
+        assert!(matches!(store.lookup(&key)?, Some(Entry::Impure(None))));
+
+        // Unknown/malformed reason decodes as Impure(None).
+        let bogus = json!({
+            "version": 2, "mode": "stage1", "status": "impure",
+            "key": store.key.to_hex().as_str(),
+            "identity": store.identity.to_hex().as_str(),
+            "reason": "not a real reason",
+            "stored_ns": crate::store::clock().as_nanos() as u64,
+        })
+        .to_string()
+            + "\n";
+        crate::store::replace(&store.path(), bogus.as_bytes())?;
+        assert!(matches!(store.lookup(&key)?, Some(Entry::Impure(None))));
+
+        // Saving a valid reason upgrades Impure(None); subsequent impure saves keep the first reason.
+        assert!(store.save(
+            &Entry::Impure(Some("files".into())),
+            &key,
+            bin,
+            Duration::ZERO
+        )?);
+        assert!(matches!(
+            store.lookup(&key)?,
+            Some(Entry::Impure(Some(ref r))) if r == "files"
+        ));
+        assert!(!store.save(
+            &Entry::Impure(Some("network".into())),
+            &key,
+            bin,
+            Duration::ZERO
+        )?);
+        assert!(matches!(
+            store.lookup(&key)?,
+            Some(Entry::Impure(Some(ref r))) if r == "files"
+        ));
         Ok(())
     }
 }

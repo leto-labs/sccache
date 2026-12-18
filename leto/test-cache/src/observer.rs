@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::process;
 
-pub const PROFILE: &str = "linux-x86_64-observer-v3:binary,closure,ld-cache,proc,cgroup,null-rw,urandom,tmp,ancestor-lookups,sysfs-topo,owned-memfd";
+pub const PROFILE: &str = "linux-x86_64-observer-v4:binary,closure,ld-cache,proc,cgroup,null-rw,urandom,tmp,ancestor-lookups,sysfs-topo,owned-memfd";
 const AT_CWD: i32 = c::AT_FDCWD;
 
 #[derive(Clone, Copy)]
@@ -407,6 +407,18 @@ fn fd_identity(pid: c::pid_t, fd: i32) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+fn opened_is_ancestor_dir(pid: c::pid_t, result: i64, rules: &Rules) -> bool {
+    if pid <= 0 || result < 0 {
+        return false;
+    }
+    let fd_link = format!("/proc/{pid}/fd/{result}");
+    // Verify the descriptor actually opened by the kernel to avoid pathname TOCTOU.
+    fs::metadata(&fd_link).is_ok_and(|meta| meta.is_dir())
+        && fs::read_link(&fd_link)
+            .ok()
+            .is_some_and(|target| rules.is_ancestor(&target))
+}
+
 #[derive(Default)]
 struct Trace {
     checkout_reads: BTreeSet<String>,
@@ -464,7 +476,15 @@ impl Trace {
         if resolved.starts_with(&rules.temp) {
             return;
         }
-        if access.kind == Lookup && !absent && rules.is_ancestor(&resolved) {
+        let ancestor_lookup = !absent
+            && rules.is_ancestor(&resolved)
+            && if access.is_open {
+                matches!(access.kind, Lookup | ReadContent)
+                    && opened_is_ancestor_dir(access.pid, result, rules)
+            } else {
+                access.kind == Lookup
+            };
+        if ancestor_lookup {
             insert(
                 &mut self.ancestor_lookups,
                 &resolved.to_string_lossy(),
@@ -660,6 +680,7 @@ struct Access {
     path: PathBuf,
     kind: PathAccess,
     loader: bool,
+    is_open: bool,
     dev_null_write_ok: bool,
     owned_memfd: bool,
 }
@@ -784,6 +805,7 @@ fn decode(
     let [a, b, d, e, f, g] = arg;
     let mut paths = Vec::new();
     let owned_memfds = &trace.owned_memfds;
+    let is_open = matches!(kind, Open | OpenAt | OpenAt2);
     let mut add =
         |dir, ptr, access_kind, dev_null_write_ok, fd_for_memfd: Option<i32>| -> io::Result<()> {
             if let Some(path) = argument_path(pid, dir, ptr)? {
@@ -797,6 +819,7 @@ fn decode(
                     path,
                     kind: access_kind,
                     loader,
+                    is_open,
                     dev_null_write_ok,
                     owned_memfd,
                 });
@@ -1108,9 +1131,68 @@ mod tests {
             path: p.into(),
             kind,
             loader: false,
+            is_open: false,
             dev_null_write_ok: false,
             owned_memfd: false,
         }
+    }
+
+    #[test]
+    fn observer_allows_ancestor_dir_opens_but_rejects_listing_and_non_open_reads() {
+        use std::os::fd::AsRawFd;
+        let rules = test_rules();
+        let pid = std::process::id() as c::pid_t;
+        let root_fd = fs::File::open("/").unwrap();
+        let etc_fd = fs::File::open("/etc").unwrap();
+        let mut trace = Trace::new();
+        for kind in [Lookup, ReadContent] {
+            trace.record_path(
+                Access {
+                    pid,
+                    is_open: true,
+                    ..access("/", kind)
+                },
+                i64::from(root_fd.as_raw_fd()),
+                &rules,
+            );
+        }
+        assert_eq!(trace.evidence(true)["class"], "pure");
+
+        // Swapped descriptor pointing to a non-ancestor dir is rejected even when entry path was "/".
+        let mut swapped = Trace::new();
+        swapped.record_path(
+            Access {
+                pid,
+                is_open: true,
+                ..access("/", ReadContent)
+            },
+            i64::from(etc_fd.as_raw_fd()),
+            &rules,
+        );
+        assert_eq!(swapped.evidence(true)["class"], "other");
+
+        // Listing an ancestor directory stays impure.
+        let mut list = Trace::new();
+        list.record_path(access("/", ListDirectory), 32, &rules);
+        assert_eq!(list.evidence(true)["class"], "other");
+
+        // Non-open ReadContent (e.g. statfs/getxattr) on an ancestor stays impure.
+        let mut statfs = Trace::new();
+        statfs.record_path(access("/", ReadContent), 0, &rules);
+        assert_eq!(statfs.evidence(true)["class"], "other");
+
+        // Opening a non-ancestor directory stays impure.
+        let mut other = Trace::new();
+        other.record_path(
+            Access {
+                pid,
+                is_open: true,
+                ..access("/etc", Lookup)
+            },
+            i64::from(etc_fd.as_raw_fd()),
+            &rules,
+        );
+        assert_eq!(other.evidence(true)["class"], "other");
     }
 
     #[test]

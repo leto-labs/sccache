@@ -212,6 +212,46 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn ancestor_dir_open_walk() {
+        unsafe extern "C" {
+            fn openat(dirfd: i32, pathname: *const i8, flags: i32) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+        // Matches no-follow walkers that open "/" with plain O_RDONLY, then O_DIRECTORY, or O_PATH.
+        let root_file = std::fs::File::open("/").unwrap();
+        drop(root_file);
+        const AT_FDCWD: i32 = -100;
+        const O_RDONLY: i32 = 0;
+        const O_DIRECTORY: i32 = 0o200000;
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_CLOEXEC: i32 = 0o2000000;
+        const O_PATH: i32 = 0o10000000;
+        let temp = std::env::temp_dir();
+        let first_dir = temp
+            .components()
+            .find_map(|c| match c {
+                std::path::Component::Normal(name) => Some(std::ffi::CString::new(name.as_encoded_bytes()).unwrap()),
+                _ => None,
+            })
+            .unwrap();
+        for flags in [
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            O_PATH | O_DIRECTORY | O_CLOEXEC,
+        ] {
+            let fd = unsafe { openat(AT_FDCWD, c"/".as_ptr(), flags) };
+            assert!(fd >= 0);
+            let child = unsafe { openat(fd, first_dir.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+            assert!(child >= 0);
+            unsafe {
+                close(child);
+                close(fd);
+            }
+        }
+        println!("ancestor walk ok");
+    }
+
+    #[test]
+    #[ignore]
     fn seeded_home() {
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let alias = std::path::PathBuf::from(std::env::var_os("MARKETS_FIXTURE_HOME").unwrap());

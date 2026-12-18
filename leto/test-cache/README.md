@@ -50,9 +50,9 @@ The Stage 1 key covers:
 
 Sandboxed misses execute with:
 
-- Landlock ABI 6+ restricting filesystem access to the executable, its shared libraries, a private writable `TMPDIR` (containing materialized `<temp>/home` when seeded), `/etc/ld.so.cache`, `/proc`, `/sys/fs/cgroup`, `/dev/null` (read/write/truncate), `/dev/urandom`, and exact pinned static sysfs topology paths (blocking volatile `cpufreq`, `cpuidle`, `vmstat`, and arbitrary `/sys/devices`).
+- Landlock ABI 6+ restricting file reads, writes, execution, and truncation to the executable, its shared libraries, a private writable `TMPDIR` (containing materialized `<temp>/home` when seeded), `/etc/ld.so.cache`, `/proc`, `/sys/fs/cgroup`, `/dev/null` (read/write/truncate), `/dev/urandom`, and exact pinned static sysfs topology files (blocking volatile `cpufreq`, `cpuidle`, `vmstat`, and arbitrary `/sys/devices`). `READ_DIR` is omitted from Landlock so no-follow dirfd walkers can open strict ancestors of the checkout or `TMPDIR` (`O_PATH`, `O_RDONLY|O_DIRECTORY`, or `O_RDONLY`), while directory listing (`getdents`/`getdents64`) remains enforced by the observer.
 - Seccomp trapping `socket` to `EACCES` and killing `execve`, `io_uring_setup`, `open_by_handle_at`, `pidfd_getfd`, `ptrace`, `process_vm_{read,write}v`, and `seccomp`.
-- Ptrace observer tracking metadata probes, `memfd_create`-owned descriptors, denials, and descendants. Any denial or non-allowlisted read/write/probe marks the run impure, reruns plain once, and caches an `impure` marker for 7 days.
+- Ptrace observer tracking metadata probes, `getdents`/`getdents64` listings, `memfd_create`-owned descriptors, denials, and descendants. Any denial or non-allowlisted read/write/probe/listing marks the run impure, reruns plain once, and caches an `impure` marker (with its first observed `reason`) for 7 days. Subsequent reruns of known-impure keys log `observer: {"skipped": "known-impure", "reason": ...}` (reserving `"unavailable"` for real observer/sandbox/store failures).
 
 Entries expire after 7 days; each of the 256 shards evicts oldest entries at 4 MiB (1 GiB total). Outputs above 1 MiB are not stored. Stored stdout/stderr are authenticated and encrypted with XChaCha20-Poly1305 keyed from the keyed environment and seed digest.
 

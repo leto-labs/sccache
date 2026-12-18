@@ -131,6 +131,7 @@ fn stage_command(root: &Path, binary: &Path, test: &str, mode: &str, run: &str) 
             | "tests::sysfs_volatile"
             | "tests::dev_null_write"
             | "tests::owned_memfd"
+            | "tests::ancestor_dir_open_walk"
             | "tests::seeded_home"
     ) {
         command.arg("--ignored");
@@ -485,7 +486,7 @@ fn stage_one_stores_replays_expires_and_quarantines() {
     assert_eq!(last()["cache"]["action"], "miss");
     assert_eq!(fs::read(&path).unwrap(), saved);
 
-    // Impure classes (files, network, exec, swallowed denial, writes, metadata-only) stay impure.
+    // Impure classes (files, network, exec, swallowed denial, writes, metadata-only, ancestor listing) stay impure.
     for test in [
         "tests::files",
         "tests::network",
@@ -493,19 +494,27 @@ fn stage_one_stores_replays_expires_and_quarantines() {
         "tests::swallowed_denial",
         "tests::other",
         "tests::sysfs_volatile",
+        "tests::ancestor_listing",
     ] {
         let impure = run(test, "active", "fill");
         assert!(impure.status.success(), "{}", details(&impure));
         let row = last();
         assert_eq!(row["cache"]["action"], "impure", "{test}: {row}");
-        let marker = fs::read_to_string(stage_entry(root, &row)).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&marker).unwrap()["status"],
-            "impure"
-        );
+        let expected_reason = row["observer"]["reason"]
+            .as_str()
+            .or_else(|| row["observer"]["class"].as_str())
+            .unwrap()
+            .to_owned();
+        let marker: Value =
+            serde_json::from_str(&fs::read_to_string(stage_entry(root, &row)).unwrap()).unwrap();
+        assert_eq!(marker["status"], "impure");
+        assert_eq!(marker["reason"], expected_reason);
         let replay = run(test, "replay", "read");
         assert!(replay.status.success(), "{}", details(&replay));
-        assert_eq!(last()["cache"]["action"], "impure");
+        let rerun = last();
+        assert_eq!(rerun["cache"]["action"], "impure");
+        assert_eq!(rerun["observer"]["skipped"], "known-impure", "{rerun}");
+        assert_eq!(rerun["observer"]["reason"], expected_reason, "{rerun}");
     }
 
     assert!(run("tests::metadata_only", "gate", "fill").status.success());
@@ -599,6 +608,8 @@ fn pure_sysfs_topology_dev_null_memfd_and_seeded_home_cache_and_replay() {
         "tests::sysfs_topology",
         "tests::dev_null_write",
         "tests::owned_memfd",
+        "tests::ancestor_lookups",
+        "tests::ancestor_dir_open_walk",
     ] {
         let stored = stage_command(root, &binary, test, "active", "store")
             .output()
@@ -610,7 +621,9 @@ fn pure_sysfs_topology_dev_null_memfd_and_seeded_home_cache_and_replay() {
             .output()
             .unwrap();
         assert!(replayed.status.success(), "{test}: {}", details(&replayed));
-        assert_eq!(last()["cache"]["action"], "replayed", "{test}: {}", last());
+        let row = last();
+        assert_eq!(row["cache"]["action"], "replayed", "{test}: {row}");
+        assert_eq!(row["observer"]["skipped"], "replayed", "{test}: {row}");
         assert_eq!(replayed.stdout, stored.stdout);
         assert_eq!(replayed.stderr, stored.stderr);
 

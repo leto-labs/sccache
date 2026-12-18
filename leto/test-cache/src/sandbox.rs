@@ -17,7 +17,11 @@ const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
 const TRUNCATE: u64 = 1 << 14;
 const IOCTL_DEV: u64 = 1 << 15;
-const HANDLED_FS: u64 = (IOCTL_DEV << 1) - 1;
+// Omit READ_DIR from Landlock because PATH_BENEATH is recursive and handling it
+// blocks O_RDONLY / O_RDONLY|O_DIRECTORY dirfd walks from "/" to TMPDIR or the
+// checkout. The observer enforces directory listing via getdents/getdents64 while
+// Landlock continues to block all unauthorized file reads and mutations.
+const HANDLED_FS: u64 = ((IOCTL_DEV << 1) - 1) & !READ_DIR;
 const TEMP_RIGHTS: u64 = HANDLED_FS & !(EXECUTE | IOCTL_DEV);
 const HANDLED_NET: u64 = 3; // TCP bind and connect.
 const SCOPED: u64 = 3; // Abstract Unix sockets and signals.
@@ -25,11 +29,10 @@ const MIN_ABI: i64 = 6;
 
 const SYSTEM_PATHS: &[(&str, u64)] = &[
     ("/etc/ld.so.cache", READ_FILE),
-    ("/proc", READ_FILE | READ_DIR),
-    ("/sys/fs/cgroup", READ_FILE | READ_DIR),
+    ("/proc", READ_FILE),
+    ("/sys/fs/cgroup", READ_FILE),
     ("/dev/null", READ_FILE | WRITE_FILE | TRUNCATE),
     ("/dev/urandom", READ_FILE),
-    ("/sys/devices/system/cpu", READ_DIR),
     ("/sys/devices/system/cpu/online", READ_FILE),
     ("/sys/devices/system/cpu/possible", READ_FILE),
     ("/sys/devices/system/cpu/present", READ_FILE),
@@ -37,7 +40,6 @@ const SYSTEM_PATHS: &[(&str, u64)] = &[
     ("/sys/devices/system/cpu/kernel_max", READ_FILE),
     ("/sys/devices/system/cpu/smt/active", READ_FILE),
     ("/sys/devices/system/cpu/smt/control", READ_FILE),
-    ("/sys/devices/system/node", READ_DIR),
     ("/sys/devices/system/node/online", READ_FILE),
     ("/sys/devices/system/node/possible", READ_FILE),
     ("/sys/devices/system/node/has_cpu", READ_FILE),
@@ -45,8 +47,6 @@ const SYSTEM_PATHS: &[(&str, u64)] = &[
     ("/sys/devices/system/node/has_normal_memory", READ_FILE),
     ("/sys/kernel/mm/transparent_hugepage/enabled", READ_FILE),
     ("/sys/kernel/mm/transparent_hugepage/defrag", READ_FILE),
-    ("/sys/class/net", READ_DIR),
-    ("/sys/class/nvme", READ_DIR),
 ];
 
 const KILLED_SYSCALLS: &[c::c_long] = &[
@@ -63,7 +63,7 @@ const KILLED_SYSCALLS: &[c::c_long] = &[
 pub fn key(base: blake3::Hash) -> blake3::Hash {
     let mut profile = blake3::Hasher::new_derive_key("leto test cache stage 1 profile");
     profile.update(
-        b"v2:metadata-observer,filtered-env,null-stdin,execveat-once,socket-eacces,sysfs-topo,dev-null-write,owned-memfd,seed-home",
+        b"v3:metadata-observer,filtered-env,null-stdin,execveat-once,socket-eacces,sysfs-topo,dev-null-write,owned-memfd,seed-home,ancestor-dir-open",
     );
     for rights in [
         HANDLED_FS,
@@ -199,8 +199,8 @@ fn restrict_files(rules: &Rules, executable: &File) -> io::Result<()> {
         for entry in entries.flatten() {
             if is_indexed_dir(&entry.file_name(), "cpu") {
                 let cpu = entry.path();
-                allow_optional(&cpu.join("topology"), READ_FILE | READ_DIR)?;
-                allow_optional(&cpu.join("cache"), READ_FILE | READ_DIR)?;
+                allow_optional(&cpu.join("topology"), READ_FILE)?;
+                allow_optional(&cpu.join("cache"), READ_FILE)?;
                 allow_optional(&cpu.join("online"), READ_FILE)?;
             }
         }
@@ -216,12 +216,9 @@ fn restrict_files(rules: &Rules, executable: &File) -> io::Result<()> {
             }
         }
     }
-    // Grant only the exact pinned sysfs files and directories from the keyed host topology snapshot.
+    // Grant only the exact pinned sysfs files from the keyed host topology snapshot.
     for path in &rules.sysfs_files {
         allow_optional(path, READ_FILE)?;
-    }
-    for path in &rules.sysfs_dirs {
-        allow_optional(path, READ_DIR)?;
     }
     allow(&open_path(&rules.temp)?, TEMP_RIGHTS)?;
     // SAFETY: the ruleset descriptor is live and no_new_privs is required before applying it.

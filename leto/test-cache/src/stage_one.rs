@@ -126,6 +126,7 @@ pub fn run(
         Ok(true) => {
             cache.action = "quarantined";
             cache.quarantined = true;
+            cache.observer = json!({"skipped": "quarantined"});
             cache.verification_error("a previous attempt in this run failed verification");
             VERIFICATION_FAILED
         }
@@ -141,8 +142,13 @@ pub fn run(
             if eligible {
                 match key::stage_one(&root, binary, args, &checkout, now, mode.writes_store()) {
                     Ok(built) => keys = Some(built),
-                    Err(error) => cache.diagnostic(&error),
+                    Err(error) => {
+                        cache.diagnostic(&error);
+                        cache.observer = json!({"skipped": "key-error"});
+                    }
                 }
+            } else {
+                cache.observer = json!({"skipped": "bypassed"});
             }
             let results = Store {
                 root: &root,
@@ -155,6 +161,7 @@ pub fn run(
                 match cache.run(command, &results, id, stage) {
                     Err(error) if command.is_some() => {
                         cache.action = "unavailable";
+                        cache.observer = json!("unavailable");
                         cache.diagnostic(&error);
                         plain(command)?
                     }
@@ -263,11 +270,13 @@ impl Run<'_> {
         if store.quarantined()? {
             self.action = "quarantined";
             self.quarantined = true;
+            self.observer = json!({"skipped": "quarantined"});
             return plain(command);
         }
         match store.lookup(&stage.output_key)? {
-            Some(Entry::Impure) => {
+            Some(Entry::Impure(reason)) => {
                 self.action = "impure";
+                self.observer = json!({"skipped": "known-impure", "reason": reason});
                 return plain(command);
             }
             Some(Entry::Pass(streams)) if stage.unchanged() && !store.quarantined()? => {
@@ -277,6 +286,7 @@ impl Run<'_> {
                 command.take();
                 emit(&streams)?;
                 self.action = "replayed";
+                self.observer = json!({"skipped": "replayed"});
                 return Ok(0);
             }
             _ => {}
@@ -284,6 +294,7 @@ impl Run<'_> {
 
         self.action = "miss";
         if !self.mode.writes_store() {
+            self.observer = json!({"skipped": "replay-miss"});
             return plain(command);
         }
         let Some((capture, status)) = self.sandbox(command, store.root, id, stage)? else {
@@ -308,16 +319,29 @@ impl Run<'_> {
             return Ok(status);
         }
 
-        self.action = "impure";
+        let observer_missing = !self.observer.is_object();
+        self.action = if observer_missing {
+            "unavailable"
+        } else {
+            "impure"
+        };
         let duration = self.sandbox_duration();
         let _seed_temp = self.prepare_plain_seed(command, store.root, stage.seed_home.as_ref())?;
         let actual = plain(command)?;
-        if actual == 0
+        if !observer_missing
+            && actual == 0
             && process::interrupted().is_none()
             && stage.unchanged()
             && self.observer["started"] == true
         {
-            self.save(store, &Entry::Impure, id, stage, duration);
+            let reason = self.observer["reason"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| match self.observer["class"].as_str() {
+                    Some("pure") if status != 0 => Some("sandboxed test failed".to_owned()),
+                    other => other.map(str::to_owned),
+                });
+            self.save(store, &Entry::Impure(reason), id, stage, duration);
         }
         Ok(actual)
     }
@@ -366,12 +390,18 @@ impl Run<'_> {
             self.observer = json!({"reason": reason});
             return Ok(None);
         };
-        // Observation paths may themselves contain the value of an environment variable.
-        self.observer = json!({
-            "class": evidence["class"], "denied": evidence["denied"],
-            "reason": evidence["reason"], "started": evidence["started"],
-            "duration_ns": start.elapsed().as_nanos() as u64,
-        });
+        // Preserve the "unavailable" sentinel when the observer dropped evidence so the
+        // caller classifies it as unavailable rather than persisting a false impure marker.
+        if evidence.is_object() {
+            // Observation paths may themselves contain the value of an environment variable.
+            self.observer = json!({
+                "class": evidence["class"], "denied": evidence["denied"],
+                "reason": evidence["reason"], "started": evidence["started"],
+                "duration_ns": start.elapsed().as_nanos() as u64,
+            });
+        } else {
+            self.observer = json!("unavailable");
+        }
         Ok(Some((capture, status)))
     }
 
@@ -426,6 +456,7 @@ impl Run<'_> {
         stage: &key::StageOne,
         expected: &Streams,
     ) -> io::Result<i32> {
+        self.observer = json!({"skipped": "verified"});
         let _seed_temp = self.prepare_plain_seed(command, store.root, stage.seed_home.as_ref())?;
         let capture = Capture::new()?;
         capture.command(command.as_mut().unwrap())?;
