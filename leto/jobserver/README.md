@@ -27,8 +27,10 @@ with `FOPEN_DIRECT_IO | FOPEN_NONSEEKABLE | FOPEN_STREAM | FOPEN_PARALLEL_DIRECT
 - **Graceful SIGTERM drain:** on `SIGTERM`/`SIGINT`, the daemon unlinks its
   `--path` symlink (preventing new opens) and continues serving existing open
   handles until `open_fhs == 0` or `--drain-timeout-secs` (default 300 s)
-  elapses. A second signal forces immediate exit. Operators should still prefer
-  restarting at `open_fhs == 0`.
+  elapses. While draining, control-socket `resize` and `set_max_per_owner`
+  refuse widenings (including `max_per_owner` `N > 0 -> 0`) while still
+  allowing shrinks and equal no-ops. A second signal forces immediate exit.
+  Operators should still prefer restarting at `open_fhs == 0`.
 - **Built-in PSI I/O throttling:** samples `/proc/pressure/io` (`full avg10`)
   with a moving average, hysteresis (`--psi-high` / `--psi-low`), and
   `--psi-max-withhold-fraction`, logging `memory some avg10` on transitions.

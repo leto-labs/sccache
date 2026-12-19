@@ -538,3 +538,143 @@ fn unclaimed_poll_reservation_expires_and_wakes_blocking_reader() {
     drop(poller);
     drop(holder);
 }
+
+#[test]
+fn drain_refuses_widening_over_control_socket_and_allows_shrinking() {
+    let mut d = TestDaemon::start(4, 2, false);
+    let mut holder = open_rw(&d.link_path, false);
+    let mut b = [0u8; 1];
+    assert_eq!(holder.read(&mut b).unwrap(), 1);
+    assert_eq!(holder.read(&mut b).unwrap(), 1);
+
+    // Park a blocking reader in the same process (capped at 2 while 2 tokens are still free).
+    let token_path = d.link_path.clone();
+    let reader = std::thread::spawn(move || {
+        let mut r = open_rw(&token_path, false);
+        let mut buf = [0u8; 1];
+        assert_eq!(r.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'+');
+        assert_eq!(r.write(b"+").unwrap(), 1);
+    });
+    d.wait_status("capped reader parked", |s| s["waiters"] == 1);
+
+    unsafe {
+        libc::kill(d.child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    d.wait_status("draining", |s| s["draining"] == true);
+
+    // Widening capacity, widening max_per_owner, and uncapping (non-zero -> 0) are refused.
+    let resp = d.ctl(json!({ "cmd": "resize", "capacity": 6 })).unwrap();
+    assert_eq!(resp["ok"], false);
+    assert!(
+        resp["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("draining")),
+        "unexpected reply: {resp}"
+    );
+
+    let resp = d
+        .ctl(json!({ "cmd": "set_max_per_owner", "max_per_owner": 3 }))
+        .unwrap();
+    assert_eq!(resp["ok"], false);
+    assert!(
+        resp["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("draining")),
+        "unexpected reply: {resp}"
+    );
+
+    let resp = d
+        .ctl(json!({ "cmd": "set_max_per_owner", "max_per_owner": 0 }))
+        .unwrap();
+    assert_eq!(resp["ok"], false);
+    assert!(
+        resp["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("draining")),
+        "unexpected reply: {resp}"
+    );
+
+    let st = d.status().unwrap();
+    assert_eq!(st["capacity"], 4);
+    assert_eq!(st["max_per_owner"], 2);
+    assert_eq!(st["waiters"], 1);
+
+    // Equal no-ops and shrinks succeed, and widening back is refused.
+    let st = d.ctl(json!({ "cmd": "resize", "capacity": 4 })).unwrap();
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["capacity"], 4);
+
+    let st = d.ctl(json!({ "cmd": "resize", "capacity": 3 })).unwrap();
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["capacity"], 3);
+
+    let st = d
+        .ctl(json!({ "cmd": "set_max_per_owner", "max_per_owner": 2 }))
+        .unwrap();
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["max_per_owner"], 2);
+
+    let st = d
+        .ctl(json!({ "cmd": "set_max_per_owner", "max_per_owner": 1 }))
+        .unwrap();
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["max_per_owner"], 1);
+
+    let resp = d
+        .ctl(json!({ "cmd": "set_max_per_owner", "max_per_owner": 2 }))
+        .unwrap();
+    assert_eq!(resp["ok"], false);
+
+    // Return both tokens so the parked reader drops below the new cap=1, completes, and drains.
+    assert_eq!(holder.write(b"++").unwrap(), 2);
+    reader.join().unwrap();
+    drop(holder);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = d.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(Instant::now() < deadline, "daemon did not exit after drain");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "daemon exit status: {status}");
+
+    // Unlimited (0) -> bounded (N > 0) shrink is allowed during drain; N -> 0 is then refused.
+    let mut d2 = TestDaemon::start(4, 0, false);
+    let holder2 = open_rw(&d2.link_path, false);
+    unsafe {
+        libc::kill(d2.child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    d2.wait_status("d2 draining", |s| s["draining"] == true);
+
+    let st = d2
+        .ctl(json!({ "cmd": "set_max_per_owner", "max_per_owner": 0 }))
+        .unwrap();
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["max_per_owner"], 0);
+
+    let st = d2
+        .ctl(json!({ "cmd": "set_max_per_owner", "max_per_owner": 2 }))
+        .unwrap();
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["max_per_owner"], 2);
+
+    let resp = d2
+        .ctl(json!({ "cmd": "set_max_per_owner", "max_per_owner": 0 }))
+        .unwrap();
+    assert_eq!(resp["ok"], false);
+    assert_eq!(d2.status().unwrap()["max_per_owner"], 2);
+
+    drop(holder2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = d2.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(Instant::now() < deadline, "d2 did not exit after drain");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "d2 exit status: {status}");
+}

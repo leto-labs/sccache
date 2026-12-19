@@ -468,6 +468,12 @@ impl JobserverState {
         if !(1..=4096).contains(&new_capacity) {
             return Err("capacity must be between 1 and 4096".into());
         }
+        if self.draining && new_capacity > self.capacity {
+            return Err(format!(
+                "cannot widen capacity from {} to {} while draining",
+                self.capacity, new_capacity
+            ));
+        }
         self.capacity = new_capacity;
         self.psi.clamp_to_capacity(self.capacity);
         Ok(self.wake_eligible(now))
@@ -480,6 +486,13 @@ impl JobserverState {
     ) -> Result<Vec<Effect>, String> {
         if new_cap > 4096 {
             return Err("max_per_owner must be between 0 (unlimited) and 4096".into());
+        }
+        if self.draining && self.max_per_owner > 0 && (new_cap == 0 || new_cap > self.max_per_owner)
+        {
+            return Err(format!(
+                "cannot widen max_per_owner from {} to {} while draining",
+                self.max_per_owner, new_cap
+            ));
         }
         self.max_per_owner = new_cap;
         Ok(self.wake_eligible(now))
@@ -1001,5 +1014,76 @@ mod tests {
         );
         assert_eq!(st.status().waiters, 0);
         assert_eq!(st.status().interrupts_total, 1);
+    }
+
+    #[test]
+    fn drain_refuses_widening_and_allows_shrinking_or_noop() {
+        let now = Instant::now();
+        let mut st = make_state(4, 2);
+        let a = st.on_open(Some((10, 1)), "rustc".into());
+        let b = st.on_open(Some((20, 1)), "rustc".into());
+
+        // Owner A hits max_per_owner=2 while 2 pool tokens remain available, so its
+        // third read parks on the per-owner cap.
+        assert_eq!(st.on_read(1, a, 1, false, now).len(), 1);
+        assert_eq!(st.on_read(2, a, 1, false, now).len(), 1);
+        assert!(st.on_read(3, a, 1, false, now).is_empty());
+        assert_eq!(st.available(), 2);
+        assert_eq!(st.status().waiters, 1);
+
+        st.set_draining();
+
+        // Refused widenings while available > 0 must not mutate cap or wake A.
+        let err = st.set_max_per_owner(3, now).unwrap_err();
+        assert!(err.contains("draining"), "unexpected error: {err}");
+        assert_eq!(st.status().max_per_owner, 2);
+        assert_eq!(st.status().waiters, 1);
+
+        let err = st.set_max_per_owner(0, now).unwrap_err();
+        assert!(err.contains("draining"), "unexpected error: {err}");
+        assert_eq!(st.status().max_per_owner, 2);
+        assert_eq!(st.status().waiters, 1);
+
+        // Fill remaining capacity and park owner B on capacity exhaustion.
+        assert_eq!(st.on_read(4, b, 1, false, now).len(), 1);
+        assert_eq!(st.on_read(5, b, 1, false, now).len(), 1);
+        let c = st.on_open(Some((30, 1)), "rustc".into());
+        assert!(st.on_read(6, c, 1, false, now).is_empty());
+        assert_eq!(st.available(), 0);
+        assert_eq!(st.status().waiters, 2);
+
+        // Refused capacity widening must not mutate capacity or wake C.
+        let err = st.resize(5, now).unwrap_err();
+        assert!(err.contains("draining"), "unexpected error: {err}");
+        assert_eq!(st.capacity(), 4);
+        assert_eq!(st.status().waiters, 2);
+
+        // Equal no-ops and shrinks remain allowed while draining.
+        assert!(st.resize(4, now).unwrap().is_empty());
+        assert_eq!(st.capacity(), 4);
+        assert!(st.resize(3, now).unwrap().is_empty());
+        assert_eq!(st.capacity(), 3);
+        assert!(st.resize(4, now).is_err());
+        assert_eq!(st.capacity(), 3);
+
+        assert!(st.set_max_per_owner(2, now).unwrap().is_empty());
+        assert_eq!(st.status().max_per_owner, 2);
+        assert!(st.set_max_per_owner(1, now).unwrap().is_empty());
+        assert_eq!(st.status().max_per_owner, 1);
+        assert!(st.set_max_per_owner(2, now).is_err());
+        assert_eq!(st.status().max_per_owner, 1);
+        assert_eq!(st.status().waiters, 2);
+
+        // Unlimited (0) -> unlimited (0) no-op and 0 -> N > 0 shrink are allowed while
+        // draining, after which N -> 0 or N -> M > N is refused.
+        let mut st_unlim = make_state(4, 0);
+        st_unlim.set_draining();
+        assert!(st_unlim.set_max_per_owner(0, now).unwrap().is_empty());
+        assert_eq!(st_unlim.status().max_per_owner, 0);
+        assert!(st_unlim.set_max_per_owner(2, now).unwrap().is_empty());
+        assert_eq!(st_unlim.status().max_per_owner, 2);
+        assert!(st_unlim.set_max_per_owner(0, now).is_err());
+        assert!(st_unlim.set_max_per_owner(3, now).is_err());
+        assert_eq!(st_unlim.status().max_per_owner, 2);
     }
 }
